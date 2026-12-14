@@ -30,12 +30,14 @@ import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
+from PIL import Image
 from requests import Session
 from requests.adapters import HTTPAdapter
 from urllib3.util import Retry
@@ -43,7 +45,8 @@ from urllib3.util import Retry
 from ..utils.config_loader import get_config_loader
 from ..utils.logger import get_logger
 from ..utils.path_manager import PathManager
-from .equipment_manager import EquipmentManager, get_equipment_manager
+from .equipment_identity import EquipmentIdentity
+from .equipment_manager import get_equipment_manager
 
 
 # ============================================================
@@ -78,6 +81,9 @@ DEFAULT_TIMEOUT = (10.0, 30.0)
 DEFAULT_USER_AGENT = "AzurLaneResearchTrackerCrawler/0.5.0"
 DEFAULT_IMAGE_DOWNLOAD_WORKERS = 8
 DEFAULT_IMAGE_DOWNLOAD_DELAY_SECONDS = 0.05
+ATLAS_PAGE_SIZE = 200
+MAX_ATLAS_PAGES = 30
+CARD_SELECTOR = ".divsort, [data-param1][data-param3], [data-type][data-rarity]"
 
 CSV_LIBRARY_FIELDNAMES = [
     "equipment_id",
@@ -352,72 +358,102 @@ def _pick_best_srcset_url(srcset: str) -> Optional[str]:
     return max(candidates, key=lambda item: item[0])[1]
 
 
+class EquipmentAtlasError(RuntimeError):
+    """图鉴或图片响应异常，禁止把本次结果送入正式同步。"""
+
+
+def _http_url(value: str, base_url: str) -> Optional[str]:
+    """排除空链接、页内占位符和内联图片。"""
+    value = value.strip()
+    if not value or value.startswith("#"):
+        return None
+    url = urljoin(base_url, value)
+    parsed = urlparse(url)
+    return url if parsed.scheme in {"http", "https"} and parsed.hostname else None
+
+
 def resolve_image_url(image_tag: Any, base_url: str) -> Optional[str]:
     """从 `<img>` 标签中解析出最高质量的图片链接。"""
     if image_tag is None:
         return None
-    srcset = image_tag.get("srcset", "")
-    if srcset:
-        best_url = _pick_best_srcset_url(srcset)
-        if best_url:
-            return urljoin(base_url, best_url)
-    src = image_tag.get("src") or image_tag.get("data-src")
-    if not src:
-        return None
-    return urljoin(base_url, src)
+    for attr in ("data-srcset", "srcset", "data-original", "data-src", "src"):
+        value = image_tag.get(attr, "")
+        if attr.endswith("srcset"):
+            if value.lstrip().startswith("data:"):
+                continue
+            value = _pick_best_srcset_url(value) or ""
+        url = _http_url(value, base_url)
+        if url:
+            return url
+    return None
+
+
+def _equipment_link(container: Any, base_url: str) -> Tuple[str, str]:
+    """优先使用带等级的词条链接，避免把同名的不同 T 级合并。"""
+    candidates = []
+    wiki_root = urlparse(urljoin(base_url, "./")).path
+    for anchor in container.select("a[href]"):
+        url = _http_url(anchor["href"], base_url)
+        if not url:
+            continue
+        parsed = urlparse(url)
+        page = unquote(parsed.path.removeprefix(wiki_root)).replace("_", " ")
+        if page.lower().startswith(("文件:", "档案:", "file:", "image:")):
+            continue
+        tier = unquote(parsed.fragment)
+        if page and not parsed.query and re.fullmatch(r"T\d+", tier, re.IGNORECASE):
+            return url, _clean_equipment_name(f"{page}#{tier.upper()}")
+        # 分类页的词条可直接以 T0 等级结尾，正式表统一使用 #T0。
+        match = re.fullmatch(r"(.+?)(?<!#)(T\d+)", page)
+        if match and not parsed.query and not tier and parsed.path.startswith(wiki_root):
+            return url, _clean_equipment_name(f"{match[1]}#{match[2]}")
+        candidates.append((url, anchor))
+    for attr in ("title", "text"):
+        for url, anchor in candidates:
+            value = anchor.get("title", "") if attr == "title" else anchor.get_text(" ", strip=True)
+            name = _clean_equipment_name(value)
+            if name:
+                return url, name
+    return "", ""
 
 
 def extract_equipment_cards(html: str, settings: CrawlerSettings) -> List[EquipmentCard]:
     """从图鉴页 HTML 中提取装备条目。"""
-    soup = BeautifulSoup(html, "html.parser")
+    return _parse_cards(BeautifulSoup(html, "html.parser"), settings)
+
+
+def _parse_cards(soup: BeautifulSoup, settings: CrawlerSettings) -> List[EquipmentCard]:
+    """解析静态图鉴或 Wiki 模板输出的卡片。"""
     cards: List[EquipmentCard] = []
     seen_urls: set[str] = set()
+    seen_names: set[str] = set()
 
-    for page_order, container in enumerate(soup.select("div.divsort"), start=1):
-        rarity_name = _sanitize_text(container.get("data-param3", ""))
-        equipment_type = _sanitize_text(container.get("data-param1", ""))
-        if not rarity_name or rarity_name not in settings.rarity_id_map:
+    for page_order, container in enumerate(soup.select(CARD_SELECTOR), start=1):
+        rarity_name = _sanitize_text(container.get("data-rarity") or container.get("data-param3", ""))
+        equipment_type = _sanitize_text(container.get("data-type") or container.get("data-param1", ""))
+        if not equipment_type or rarity_name not in settings.rarity_id_map:
             continue
-        if equipment_type == "特殊兵装":
+        category = _sanitize_text(container.get("data-category", ""))
+        if category and category != "装备":
             continue
-
-        raw_text = _sanitize_text(container.get_text(" ", strip=True))
-        if any(keyword and keyword in raw_text for keyword in settings.exclude_keywords):
+        if any("兵装" in value for value in (equipment_type, container.get("data-param0", ""))):
             continue
-
-        anchors = container.find_all("a", href=True)
-        image_tag = container.find("img")
-        if not anchors or image_tag is None:
+        if equipment_type in {"装备外观", "外观", "设计图", "装备设计图"}:
             continue
 
-        anchor = anchors[0]
-        source_url = urljoin(settings.source_url, anchor.get("href", ""))
-        if not source_url or source_url in seen_urls:
+        source_url, name_text = _equipment_link(container, settings.source_url)
+        if not name_text or name_text in seen_names or source_url in seen_urls:
             continue
-        seen_urls.add(source_url)
+        raw_text = f"{equipment_type} {name_text} {container.get_text(' ', strip=True)}"
+        if "特殊兵装" in raw_text or any(keyword and keyword in raw_text for keyword in settings.exclude_keywords):
+            continue
 
-        image_url = resolve_image_url(image_tag, settings.source_url)
+        image_url = resolve_image_url(container.find("img"), settings.source_url)
         if not image_url:
             continue
 
-        title_text = ""
-        name_text = ""
-        for candidate in anchors:
-            candidate_title = _clean_equipment_name(candidate.get("title", ""))
-            if candidate_title:
-                title_text = candidate_title
-                break
-        if not title_text:
-            for candidate in anchors:
-                candidate_text = _clean_equipment_name(candidate.get_text(" ", strip=True))
-                if candidate_text:
-                    name_text = candidate_text
-                    break
-        else:
-            name_text = title_text
-        if not name_text:
-            continue
-
+        seen_urls.add(source_url)
+        seen_names.add(name_text)
         cards.append(
             EquipmentCard(
                 crawl_id="",
@@ -458,20 +494,21 @@ def select_sample_cards(
 def assign_crawl_ids(cards: Sequence[EquipmentCard]) -> List[EquipmentCard]:
     """给抽样后的装备条目分配项目风格的 ID。"""
     equipment_manager = get_equipment_manager()
+    current = equipment_manager.get_all()
     known_ids = {
         str(item.get("name", "")).strip(): str(item.get("equipment_id", "")).strip()
-        for item in equipment_manager.get_all()
+        for item in current
         if str(item.get("name", "")).strip() and str(item.get("equipment_id", "")).strip()
     }
-    seed_general_id = equipment_manager._generate_id(False)
-    next_general_number = int(seed_general_id[1:]) if seed_general_id.startswith("G") and seed_general_id[1:].isdigit() else 1
+    if len(known_ids) != len(current) or len(set(known_ids.values())) != len(current):
+        raise ValueError("正式库装备身份缺失或重复，停止分配")
+    batch = EquipmentIdentity(equipment_manager.data_dir, known_ids.values())
 
     output: List[EquipmentCard] = []
     for card in cards:
         equipment_id = known_ids.get(card.name)
         if not equipment_id:
-            equipment_id = f"G{next_general_number:04d}"
-            next_general_number += 1
+            equipment_id = batch.allocate()
             known_ids[card.name] = equipment_id
         output.append(replace(card, crawl_id=equipment_id))
     return output
@@ -534,12 +571,10 @@ class EquipmentCrawler:
         self.logger = get_logger()
         self.settings = CrawlerSettings.from_mapping(config_data or load_crawler_config())
         default_workspace = PathManager.get_project_root() / self.settings.workspace_base_dir / self.settings.runs_dir_name
-        default_workspace.mkdir(parents=True, exist_ok=True)
         self.workspace_root = workspace_root or default_workspace
         self.session = session or self._build_session()
         self._image_session_local = threading.local()
         self._image_cache_lock = threading.Lock()
-        self._page_cache: Dict[str, str] = {}
         self._image_cache: Dict[str, bytes] = {}
 
     def _build_session(self) -> Session:
@@ -581,19 +616,106 @@ class EquipmentCrawler:
         """请求超时配置。"""
         return self.settings.timeout
 
-    def fetch_page_html(self) -> str:
-        """抓取装备图鉴页 HTML。"""
-        cached_html = self._page_cache.get(self.settings.source_url)
-        if cached_html is not None:
-            return cached_html
-
-        response = self.session.get(self.settings.source_url, timeout=self.timeout)
-        response.raise_for_status()
-        response.encoding = response.apparent_encoding or response.encoding
-        html = response.text
-        self._page_cache[self.settings.source_url] = html
+    def _request_atlas(self, url: str, **kwargs: Any) -> requests.Response:
+        """初始页面和分页请求沿用相同的重试、限速与超时策略。"""
+        try:
+            response = self.session.get(url, timeout=self.timeout, **kwargs)
+            response.raise_for_status()
+        except requests.RequestException as exc:
+            raise EquipmentAtlasError(f"装备图鉴请求失败: {exc}") from exc
         time.sleep(self.settings.request_delay_seconds)
-        return html
+        return response
+
+    def fetch_page_html(self) -> str:
+        """每次运行重新读取图鉴，避免缓存空白页或过期的查询结果。"""
+        response = self._request_atlas(self.settings.source_url)
+        response.encoding = "utf-8"
+        return response.text
+
+    def _fetch_equipment_page(self, offset: int) -> str:
+        """使用图鉴的 SMW 列表模板，只查询装备分类，不请求特殊兵装。"""
+        # 统计与分页共用条件，避免把缺少装备基本字段的分类页计入总数。
+        criteria = "[[分类:装备]][[稀有度::+]][[类型::+]]"
+        ordering = "|sort=排序编号,装备ID|order=asc"
+        query = (
+            "{{#ask:" + criteria + "|?稀有度|?类型" + ordering
+            + "|format=template|template=装备图鉴列表"
+            "|named args=yes|link=none|headers=hide|mainlabel="
+            f"|limit={ATLAS_PAGE_SIZE}|offset={offset}" + "}}"
+        )
+        if offset == 0:
+            count_query = "{{#ask:" + criteria + ordering + "|format=count}}"
+            query = f'<span id="atlas-count">{count_query}</span>\n{query}'
+        response = self._request_atlas(
+            urljoin(self.settings.source_url, "api.php"),
+            params={
+                "action": "parse", "format": "json", "prop": "text",
+                "contentmodel": "wikitext", "title": "装备图鉴", "text": query,
+            },
+        )
+        try:
+            payload = response.json()
+            if isinstance(payload, dict) and "error" in payload:
+                raise EquipmentAtlasError(f"装备分页查询失败 (offset={offset}): {payload['error']}")
+            text = payload["parse"]["text"]
+            if isinstance(text, dict):
+                text = text["*"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise EquipmentAtlasError(f"装备分页响应格式异常 (offset={offset})") from exc
+        if not isinstance(text, str) or not text.strip():
+            raise EquipmentAtlasError(f"装备分页响应为空 (offset={offset})")
+        return text
+
+    def _fetch_paginated_cards(self) -> List[EquipmentCard]:
+        """按原始卡片数翻页，过滤和去重均不能影响下一页的偏移量。"""
+        cards: Dict[str, EquipmentCard] = {}
+        offset = 0
+        expected = None
+        for _ in range(MAX_ATLAS_PAGES):
+            soup = BeautifulSoup(self._fetch_equipment_page(offset), "html.parser")
+            if offset == 0:
+                counter = soup.select_one("#atlas-count")
+                total = counter.get_text(strip=True).replace(",", "") if counter else ""
+                if total.isdecimal():
+                    expected = int(total)
+            count = len(soup.select(CARD_SELECTOR))
+            page = _parse_cards(soup, self.settings)
+            if not page:
+                raise EquipmentAtlasError(f"装备分页未解析到有效装备，请检查 Wiki 模板 (offset={offset})")
+            previous = len(cards)
+            for card in page:
+                if card.name not in cards:
+                    cards[card.name] = replace(card, page_order=offset + card.page_order)
+            if len(cards) == previous:
+                raise EquipmentAtlasError(f"装备分页内容重复 (offset={offset})")
+            offset += count
+            if expected is not None:
+                if offset < expected:
+                    continue
+                if len(cards) != expected:
+                    raise EquipmentAtlasError(f"装备数量不符，Wiki 共 {expected} 条，解析到 {len(cards)} 条")
+            elif soup.select_one(".smw-template-furtherresults"):
+                continue
+            elif count >= ATLAS_PAGE_SIZE:
+                raise EquipmentAtlasError("装备分页达到上限且缺少总数和翻页标记，无法确认完整性")
+            return list(cards.values())
+        raise EquipmentAtlasError("装备分页超过安全上限，已停止更新")
+
+    def fetch_cards(self, html: Optional[str] = None) -> List[EquipmentCard]:
+        """只读取装备元数据，可独立校验图鉴，无需下载图片或写入 CSV。"""
+        soup = BeautifulSoup(self.fetch_page_html() if html is None else html, "html.parser")
+        text = re.sub(r"\s+", "", soup.get_text("", strip=True))
+        paginated = "装备图鉴" in text and (
+            ("查询到结果" in text and "每页显示" in text)
+            or ("CardSelectTr.js" in text and not soup.select_one(CARD_SELECTOR))
+        )
+        if paginated or soup.select_one(".smw-template-furtherresults"):
+            self.logger.info("检测到分页图鉴，正在分批读取装备分类")
+            return self._fetch_paginated_cards()
+        cards = _parse_cards(soup, self.settings)
+        if not cards:
+            raise EquipmentAtlasError("图鉴未解析到有效装备，请检查网络、访问限制或 Wiki 页面结构")
+        return cards
 
     def _prepare_workspace(self, workspace_name: Optional[str] = None) -> Dict[str, Path]:
         """创建本次运行的独立目录结构。"""
@@ -649,6 +771,13 @@ class EquipmentCrawler:
         )
         response.raise_for_status()
         content = response.content
+        try:
+            with Image.open(BytesIO(content)) as image:
+                image.load()
+                if min(image.size) <= 1:
+                    raise EquipmentAtlasError(f"装备图片为占位图: {image_url}")
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            raise EquipmentAtlasError(f"装备图片无法解码: {image_url}") from exc
         with self._image_cache_lock:
             self._image_cache[image_url] = content
         destination.write_bytes(content)
@@ -735,8 +864,10 @@ class EquipmentCrawler:
         raw_html_path = workspace["raw_dir"] / "equipment_atlas.html"
         raw_html_path.write_text(html, encoding="utf-8")
 
-        cards = extract_equipment_cards(html, self.settings)
+        cards = self.fetch_cards(html)
         sampled_cards = select_sample_cards(cards, self.settings, sample_size_override)
+        if not sampled_cards:
+            raise EquipmentAtlasError("没有符合抽样条件的装备，请检查稀有度配置")
         sampled_cards = assign_crawl_ids(sampled_cards)
 
         download_plan: List[Tuple[EquipmentCard, Path]] = []
@@ -818,7 +949,7 @@ class EquipmentCrawler:
         if progress_callback is not None:
             progress_callback(15, "装备图鉴页面已保存，正在解析装备卡片。", str(raw_html_path))
 
-        cards = extract_equipment_cards(html, self.settings)
+        cards = self.fetch_cards(html)
         sampled_cards = assign_crawl_ids(cards)
         if progress_callback is not None:
             progress_callback(25, "装备卡片解析完成，正在生成图片下载计划。", f"装备数量={len(sampled_cards)}")

@@ -17,7 +17,7 @@ import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QMenu
 
-from ui.main_window import EquipmentCountEditDialog, MainWindow, polish_equipment_context_menu
+from ui.main_window import EquipmentCountEditDialog, MainWindow, RecordEditSnapshot, polish_equipment_context_menu
 from ui.theme import get_theme_skin
 
 
@@ -84,7 +84,12 @@ def test_user_data_page_applies_manual_record_update_with_active_date(
             equipment_count: int,
             fragment_count: int,
             target_date: str | None = None,
+            *,
+            expected_name: str,
+            expected_record: dict[str, int],
         ) -> bool:
+            assert expected_name == "试作型彩装"
+            assert expected_record == {"equipment_count": 1, "fragment_count": 2}
             update_calls.append((equipment_id, equipment_count, fragment_count, str(target_date)))
             return True
 
@@ -92,7 +97,8 @@ def test_user_data_page_applies_manual_record_update_with_active_date(
     monkeypatch.setattr(page, "refresh_equipment_table", lambda: refresh_calls.append("user_table"))
     monkeypatch.setattr(window, "refresh_data_dependent_pages", lambda page_key, **_kwargs: dependent_calls.append(page_key))
 
-    assert page._apply_user_equipment_record_update("S8-001", "试作型彩装", 3, 49) is True
+    snapshot = RecordEditSnapshot(page._active_user_record_date, "S8-001", "试作型彩装", 1, 2, True)
+    assert page._apply_user_equipment_record_update(snapshot, 3, 49) is True
 
     assert update_calls == [("S8-001", 3, 49, "2026-07-12")]
     assert refresh_calls == ["user_table"]
@@ -106,9 +112,10 @@ def test_user_data_page_rejects_decimal_negative_or_bool_values(qapp: QApplicati
     window = MainWindow()
     page = window.pages["user_data"]
 
-    assert page._apply_user_equipment_record_update("S8-001", "试作型彩装", -1, 0) is False
-    assert page._apply_user_equipment_record_update("S8-001", "试作型彩装", 1.5, 0) is False
-    assert page._apply_user_equipment_record_update("S8-001", "试作型彩装", True, 0) is False
+    snapshot = RecordEditSnapshot("2026-07-12", "S8-001", "试作型彩装", 0, 0, False)
+    assert page._apply_user_equipment_record_update(snapshot, -1, 0) is False
+    assert page._apply_user_equipment_record_update(snapshot, 1.5, 0) is False
+    assert page._apply_user_equipment_record_update(snapshot, True, 0) is False
     assert "只能是 ≥ 0 的整数" in page.user_data_status_label.text()
     window.close()
 
@@ -136,7 +143,12 @@ def test_research_progress_page_applies_manual_record_update_and_refreshes_relat
             equipment_count: int,
             fragment_count: int,
             target_date: str | None = None,
+            *,
+            expected_name: str,
+            expected_record: dict[str, int],
         ) -> bool:
+            assert expected_name == "试作型金装"
+            assert expected_record == {}
             update_calls.append((equipment_id, equipment_count, fragment_count, str(target_date)))
             return True
 
@@ -144,7 +156,8 @@ def test_research_progress_page_applies_manual_record_update_and_refreshes_relat
     monkeypatch.setattr(page, "refresh_progress", lambda: refresh_calls.append("research_progress"))
     monkeypatch.setattr(window, "refresh_data_dependent_pages", lambda page_key, **_kwargs: dependent_calls.append(page_key))
 
-    assert page._apply_progress_equipment_record_update("S8-002", "试作型金装", 1, 22) is True
+    snapshot = RecordEditSnapshot("2026-07-12", "S8-002", "试作型金装", 0, 0, False)
+    assert page._apply_progress_equipment_record_update(snapshot, 1, 22) is True
 
     assert update_calls == [("S8-002", 1, 22, "2026-07-12")]
     assert refresh_calls == ["research_progress"]

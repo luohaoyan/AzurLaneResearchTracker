@@ -433,8 +433,10 @@ class GuiTaskManager(QObject):
         self.logger.info(f"已删除任务记录：{task_id}")
         return True
 
-    def is_running(self) -> bool:
-        """判断是否已有后台长任务运行。"""
+    def is_running(self, task_id: Optional[str] = None) -> bool:
+        """判断后台长任务是否运行，可限定为指定任务。"""
+        if task_id is not None:
+            return self._active_task_id == task_id
         thread_running = self._thread is not None and self._thread.isRunning()
         process_running = self._process is not None and self._process.state() != QProcess.ProcessState.NotRunning
         return self._active_task_id is not None or thread_running or process_running

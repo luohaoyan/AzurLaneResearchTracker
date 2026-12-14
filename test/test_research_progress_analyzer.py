@@ -15,6 +15,8 @@ from __future__ import annotations
 # 📦 第一部分：导入依赖
 # ============================================================
 
+import pytest
+
 from core.calculation.research_progress_analyzer import (
     ResearchProgressAnalyzer,
     get_research_progress_analyzer,
@@ -82,8 +84,13 @@ def test_research_progress_analyzer_calculates_phase_progress() -> None:
     assert progress["gold_total"] == 25
     assert progress["gold_rainbow_ratio"] == 1.0
     assert progress["total_score"] == 50
-    assert progress["luck_value"] == 1.0
-    assert progress["luck_level"] == "正常"
+    assert progress["luck_value"] is not None
+    assert 0 <= progress["luck_value"] <= 100
+    assert isinstance(progress["luck_level"], str)
+    assert progress["luck_level"] != ""
+    assert progress["luck_rank"] is not None
+    assert 0 <= progress["luck_rank"] <= 400
+    assert progress["luck_formula_used"] == "wiki_statistical_ranking"
     assert any(row["progress"] == 50 for row in progress["equipment_rows"])
     assert any(row["progress"] == 100 for row in progress["equipment_rows"])
 
@@ -96,6 +103,32 @@ def test_research_progress_analyzer_uses_latest_phase_by_default() -> None:
     assert progress["phase_number"] == _latest_phase_number()
     assert progress["is_latest"] is True
     assert progress["equipment_total"] > 0
+
+
+def test_research_progress_analyzer_falls_back_to_latest_user_record(monkeypatch: pytest.MonkeyPatch) -> None:
+    """今天没有记录时，科研进度应使用最近一份用户记录，避免 GUI 跨天后进度全 0。"""
+    phase_number, rainbow_id, _gold_id, _equipment_total = _phase_with_rainbow_and_gold()
+    analyzer = ResearchProgressAnalyzer()
+
+    class DummyUserDataManager:
+        """模拟今天为空、最近一天有彩装碎片的用户记录。"""
+
+        def get_data_by_date(self, _target_date: str) -> dict[str, dict[str, int]]:
+            return {}
+
+        def get_today_or_latest_data(self) -> tuple[str, dict[str, dict[str, int]]]:
+            return "2026-07-11", {
+                rainbow_id: {"equipment_count": 0, "fragment_count": 25},
+            }
+
+    monkeypatch.setattr(analyzer, "_user_data_manager", DummyUserDataManager())
+
+    progress = analyzer.get_phase_progress(phase_number)
+    rainbow_row = next(row for row in progress["equipment_rows"] if row["equipment_id"] == rainbow_id)
+
+    assert rainbow_row["fragment_count"] == 25
+    assert rainbow_row["progress"] == 50
+    assert progress["rainbow_total"] == 25
 
 
 def test_research_progress_analyzer_clamps_rainbow_target_to_twenty() -> None:

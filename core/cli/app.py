@@ -46,6 +46,7 @@ class RecordEntry:
     equipment_id: str
     equipment_count: int
     fragment_count: int
+    expected_name: str
 
 
 # ============================================================
@@ -290,8 +291,12 @@ def _build_record_entry(equipment_id: Any, equipment_count: Any, fragment_count:
     eq_id = str(equipment_id).strip()
     if not eq_id:
         return None, "装备 ID 不能为空"
-    if get_equipment_manager().get_by_id(eq_id) is None:
+    selected = get_equipment_manager().get_by_id(eq_id)
+    if selected is None:
         return None, f"装备 ID 不存在：{eq_id}"
+    name = selected.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return None, f"装备名称异常，请刷新装备库：{eq_id}"
 
     try:
         count = int(str(equipment_count).strip())
@@ -301,13 +306,13 @@ def _build_record_entry(equipment_id: Any, equipment_count: Any, fragment_count:
 
     if count < 0 or fragment < 0:
         return None, "件数和碎片数不能是负数"
-    return RecordEntry(eq_id, count, fragment), None
+    return RecordEntry(eq_id, count, fragment, name), None
 
 
-def _load_record_batch_file(batch_file: str) -> Tuple[Dict[str, Dict[str, int]], List[str]]:
-    """读取批量录入 CSV，并返回可直接交给 UserDataManager 的记录字典。"""
+def _load_record_batch_file(batch_file: str) -> Tuple[Dict[str, RecordEntry], List[str]]:
+    """逐条保留读取批量录入文件时的装备身份。"""
     path = Path(batch_file).expanduser()
-    records: Dict[str, Dict[str, int]] = {}
+    records: Dict[str, RecordEntry] = {}
     errors: List[str] = []
     required_fields = {"equipment_id", "equipment_count", "fragment_count"}
 
@@ -336,10 +341,7 @@ def _load_record_batch_file(batch_file: str) -> Tuple[Dict[str, Dict[str, int]],
                     errors.append(f"第 {row_number} 行：装备 ID 重复：{entry.equipment_id}")
                     continue
                 if entry is not None:
-                    records[entry.equipment_id] = {
-                        "equipment_count": entry.equipment_count,
-                        "fragment_count": entry.fragment_count,
-                    }
+                    records[entry.equipment_id] = entry
     except OSError as exc:
         return records, [f"读取批量文件失败：{exc}"]
 
@@ -371,8 +373,9 @@ def command_record(record_values: Optional[Sequence[str]] = None, batch_file: Op
         if dry_run:
             console.print(f"[green]校验通过：{entry.equipment_id}，未写入数据。[/green]")
             return 0
-        if not user_data_mgr.update_record(entry.equipment_id, entry.equipment_count, entry.fragment_count):
-            console.print(f"[red]保存失败：{entry.equipment_id}[/red]")
+        if not user_data_mgr.update_record(entry.equipment_id, entry.equipment_count, entry.fragment_count,
+                                           expected_name=entry.expected_name):
+            console.print(f"[red]保存失败：{entry.equipment_id}，{user_data_mgr.last_save_error}[/red]")
             return 1
         console.print(f"[green]已保存：{entry.equipment_id}[/green]")
         _print_record_summary(user_data_mgr)
@@ -386,12 +389,16 @@ def command_record(record_values: Optional[Sequence[str]] = None, batch_file: Op
         if dry_run:
             console.print(f"[green]校验通过：{len(records)} 条记录，未写入数据。[/green]")
             return 0
-        result = user_data_mgr.update_batch(records)
+        result = user_data_mgr.update_batch(
+            {eid: {"equipment_count": entry.equipment_count, "fragment_count": entry.fragment_count}
+             for eid, entry in records.items()},
+            expected_names={eid: entry.expected_name for eid, entry in records.items()},
+        )
         console.print(
             f"[green]批量录入完成：成功 {result.get('success', 0)} 条，失败 {result.get('failed', 0)} 条。[/green]"
         )
         if result.get("failed", 0):
-            _print_record_errors([f"保存失败：{eq_id}" for eq_id in result.get("failed_ids", [])])
+            _print_record_errors([f"保存失败：{eq_id}，{result['errors'][eq_id]}" for eq_id in result["failed_ids"]])
             return 1
         _print_record_summary(user_data_mgr)
         return 0
@@ -452,10 +459,11 @@ def command_record(record_values: Optional[Sequence[str]] = None, batch_file: Op
                 console.print("[red]件数和碎片数不能是负数。[/red]")
                 continue
 
-            if user_data_mgr.update_record(equipment_id, count, frag):
+            if user_data_mgr.update_record(equipment_id, count, frag, expected_name=equipment_name):
                 console.print("[green]已保存。[/green]")
             else:
-                console.print("[red]保存失败。[/red]")
+                console.print(f"[red]保存失败：{equipment_id}，{user_data_mgr.last_save_error}[/red]")
+                return 1
             break
 
     _print_record_summary(user_data_mgr)
@@ -530,40 +538,47 @@ def command_export(kind: Optional[str] = None, output: Optional[str] = None, dat
         console.print("[red]没有选择导出类型。[/red]")
         return
 
-    try:
-        resolved = _export_kind_to_method(kind)
-        if resolved == "equipment":
-            path = export_mgr.export_equipment_library(export_target)
-            console.print(f"[green]已导出装备库：{path}[/green]")
-            return
-        if resolved == "research":
-            path = export_mgr.export_research_phases(export_target)
-            console.print(f"[green]已导出科研期数：{path}[/green]")
-            return
-        if resolved == "today":
-            target_date = date_str or date.today().isoformat()
-            path = export_mgr.export_user_records(target_date, export_target)
-            console.print(f"[green]已导出 {target_date} 记录：{path}[/green]")
-            return
-        if resolved == "all":
-            path = export_mgr.export_all_user_records(export_target)
-            console.print(f"[green]已导出全部历史记录：{path}[/green]")
-            return
-        if resolved == "luck":
-            path = export_mgr.export_luck_summary(export_target)
-            console.print(f"[green]已导出欧非汇总：{path}[/green]")
-            return
-        if resolved == "full":
-            result = export_mgr.export_full_report(export_target)
-            console.print("[green]已导出完整报告：[/green]")
-            for key, value in result.items():
-                console.print(f"  - {key}: {value}")
-            return
-
+    resolved = _export_kind_to_method(kind)
+    # 记录本次刚导出成功的路径，清理时必须保护它，避免旧日期文件刚生成就被挤掉。
+    protected_path: Optional[str] = None
+    if resolved == "equipment":
+        path = export_mgr.export_equipment_library(export_target)
+        protected_path = path
+        console.print(f"[green]已导出装备库：{path}[/green]")
+    elif resolved == "research":
+        path = export_mgr.export_research_phases(export_target)
+        protected_path = path
+        console.print(f"[green]已导出科研期数：{path}[/green]")
+    elif resolved == "today":
+        target_date = date_str or date.today().isoformat()
+        path = export_mgr.export_user_records(target_date, export_target)
+        protected_path = path
+        console.print(f"[green]已导出 {target_date} 记录：{path}[/green]")
+    elif resolved == "all":
+        path = export_mgr.export_all_user_records(export_target)
+        protected_path = path
+        console.print(f"[green]已导出全部历史记录：{path}[/green]")
+    elif resolved == "luck":
+        path = export_mgr.export_luck_summary(export_target)
+        protected_path = path
+        console.print(f"[green]已导出欧非汇总：{path}[/green]")
+    elif resolved == "full":
+        result = export_mgr.export_full_report(export_target)
+        protected_path = result.get("output_dir")
+        console.print("[green]已导出完整报告：[/green]")
+        for key, value in result.items():
+            console.print(f"  - {key}: {value}")
+    else:
         console.print("[red]未知的导出类型。[/red]")
-    finally:
-        if not export_target:
-            export_mgr.cleanup_exports()
+        return
+
+    # 只有导出成功、且写入默认导出目录时才清理旧缓存。
+    # 导出过程中若抛异常会在此前中断，绝不会触发清理，也不会被清理异常掩盖。
+    if not export_target:
+        try:
+            export_mgr.cleanup_exports(protect_path=protected_path)
+        except Exception as exc:  # 清理失败不应影响已完成的导出结果
+            console.print(f"[yellow]导出已完成，但旧导出清理失败：{exc}[/yellow]")
 
 
 def _show_menu() -> None:

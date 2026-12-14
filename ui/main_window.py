@@ -24,7 +24,7 @@ from matplotlib import rcParams
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from PySide6.QtCore import QEasingCurve, QEvent, QObject, QParallelAnimationGroup, QDate, QPropertyAnimation, QThread, Qt, QTimer, Signal, Slot
-from PySide6.QtGui import QAction, QColor, QIcon, QMovie, QPixmap, QResizeEvent, QTextCharFormat, QWheelEvent
+from PySide6.QtGui import QAction, QCloseEvent, QColor, QIcon, QMovie, QPixmap, QResizeEvent, QTextCharFormat, QWheelEvent
 from PySide6.QtWidgets import (
     QApplication,
     QAbstractItemView,
@@ -64,6 +64,7 @@ from core.calculation.fragment_calculator import get_fragment_calculator
 from core.calculation.research_progress_analyzer import get_research_progress_analyzer
 from core.calculation.luck_calculator import get_luck_calculator
 from core.calculation.user_data_manager import get_user_data_manager
+from core.data.equipment_identity import HistoryState, confirm_empty_history, get_history_state
 from core.data.equipment_manager import get_equipment_manager
 from core.data.research_manager import get_research_manager
 from core.state.runtime_state import TaskStateKind, get_runtime_state_manager
@@ -302,6 +303,58 @@ class BusyOverlay(QWidget):
         self.spinner_label.setText(self._frames[self._frame_index])
 
 
+_RECORD_SNAPSHOT_ROLE = Qt.ItemDataRole.UserRole + 1
+
+
+@dataclass(frozen=True)
+class RecordEditSnapshot:
+    """与表格行一起移动，菜单或弹窗期间不随页面刷新改变。"""
+
+    record_date: str
+    equipment_id: str
+    equipment_name: str
+    equipment_count: int
+    fragment_count: int
+    exists: bool
+
+    @property
+    def expected_record(self) -> Dict[str, int]:
+        if not self.exists:
+            return {}
+        return {"equipment_count": self.equipment_count, "fragment_count": self.fragment_count}
+
+    @staticmethod
+    def find_in_table(table: QTableWidget, equipment_id: str, equipment_name: str,
+                      equipment_count: int, fragment_count: int) -> Optional["RecordEditSnapshot"]:
+        """直接打开编辑框时也必须找到对应的展示快照，不能重新读取最新日期。"""
+        for row in range(table.rowCount()):
+            item = table.item(row, 0)
+            if item is None or item.data(Qt.ItemDataRole.UserRole) != equipment_id:
+                continue
+            snapshot = item.data(_RECORD_SNAPSHOT_ROLE)
+            if (isinstance(snapshot, RecordEditSnapshot) and snapshot.equipment_name == equipment_name
+                    and snapshot.equipment_count == equipment_count and snapshot.fragment_count == fragment_count):
+                return snapshot
+        return None
+
+
+class _LargeCountEdit(QLineEdit):
+    """用十进制文本编辑超限历史数量，避免经过 Qt 整型转换。"""
+
+    def __init__(self, value: int, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setObjectName("large_count_edit")
+        self.setMaxLength(2**31 - 1)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setText(str(value))
+
+    def value(self) -> int:
+        text = self.text()
+        if not text.isascii() or not text.isdecimal():
+            raise ValueError("请输入非负整数。")
+        return int(text)
+
+
 class EquipmentCountEditDialog(QDialog):
     """
     装备数量与碎片数量编辑弹窗。
@@ -342,18 +395,18 @@ class EquipmentCountEditDialog(QDialog):
         title = QLabel(f"修改：{equipment_name}")
         title.setObjectName("equipment_edit_title")
         title.setWordWrap(True)
-        hint = QLabel("仅允许输入 ≥ 0 的整数；保存后会刷新相关进度和趋势数据。")
-        hint.setObjectName("equipment_edit_hint")
-        hint.setWordWrap(True)
+        self.hint = QLabel("仅允许输入 ≥ 0 的整数；保存后会刷新相关进度和趋势数据。")
+        self.hint.setObjectName("equipment_edit_hint")
+        self.hint.setWordWrap(True)
         root.addWidget(title)
-        root.addWidget(hint)
+        root.addWidget(self.hint)
 
         form = QFormLayout()
         form.setContentsMargins(0, 4, 0, 4)
         form.setHorizontalSpacing(14)
         form.setVerticalSpacing(12)
-        self.equipment_count_spin = self._build_count_spinbox(equipment_count)
-        self.fragment_count_spin = self._build_count_spinbox(fragment_count)
+        self.equipment_count_spin = self._build_count_editor(equipment_count)
+        self.fragment_count_spin = self._build_count_editor(fragment_count)
         form.addRow("装备数", self.equipment_count_spin)
         form.addRow("碎片数", self.fragment_count_spin)
         root.addLayout(form)
@@ -381,11 +434,25 @@ class EquipmentCountEditDialog(QDialog):
         """
         return self.equipment_count_spin.value(), self.fragment_count_spin.value()
 
-    def _build_count_spinbox(self, value: int) -> QSpinBox:
-        """创建限定为非负整数的数量输入框。"""
+    def accept(self) -> None:
+        """在关闭弹窗前拒绝无效文本或 Python 无法转换的超长整数。"""
+        for label, editor in (("装备数", self.equipment_count_spin), ("碎片数", self.fragment_count_spin)):
+            try:
+                editor.value()
+            except ValueError:
+                self.hint.setText(f"{label}无效或位数过多，请输入非负整数。尚未保存。")
+                editor.setFocus()
+                editor.selectAll()
+                return
+        super().accept()
+
+    def _build_count_editor(self, value: int) -> QSpinBox | _LargeCountEdit:
+        """在创建控件前按原值选择编辑器，普通数量保留步进操作。"""
+        if value > self.MAX_COUNT:
+            return _LargeCountEdit(value, self)
         spinbox = QSpinBox(self)
         spinbox.setRange(0, self.MAX_COUNT)
-        spinbox.setValue(max(0, min(self.MAX_COUNT, int(value))))
+        spinbox.setValue(value)
         spinbox.setSingleStep(1)
         spinbox.setAccelerated(True)
         spinbox.setKeyboardTracking(False)
@@ -417,7 +484,7 @@ class EquipmentCountEditDialog(QDialog):
             font-size: 13px;
             background: transparent;
         }}
-        QSpinBox {{
+        QSpinBox, QLineEdit#large_count_edit {{
             background: {tokens.surface_soft};
             color: {tokens.text};
             border: 1px solid {tokens.line};
@@ -426,7 +493,7 @@ class EquipmentCountEditDialog(QDialog):
             min-height: 28px;
             font-size: 14px;
         }}
-        QSpinBox:focus {{
+        QSpinBox:focus, QLineEdit#large_count_edit:focus {{
             border-color: {tokens.azure};
             background: {tokens.surface_glow};
         }}
@@ -1456,7 +1523,7 @@ class UserDataPage(BasePage):
         self._icon_cache: Dict[str, QIcon] = {}
         self._active_user_record_date = QDate.currentDate().toString("yyyy-MM-dd")
         self._table_refresh_chunk_size = 24
-        self._player_table_refresh_generation = 0
+        self._player_refresh_button: Optional[QPushButton] = None
         self._library_table_refresh_generation = 0
         self._pending_player_table_refresh: Optional[Callable[[], None]] = None
         self._pending_library_table_refresh: Optional[Callable[[], None]] = None
@@ -1637,21 +1704,47 @@ class UserDataPage(BasePage):
         使用示例：
             page.refresh_equipment_table()
         """
-        equipments = self._filtered_equipment_rows()
+        self._cancel_player_table_refresh()
+        record_date, equipments = self._filtered_equipment_rows()
         if deferred:
-            self._populate_player_table_deferred(equipments, finished_callback)
+            self._populate_player_table_deferred(record_date, equipments, finished_callback)
             return
-        self._player_table_refresh_generation += 1
-        self.table.setUpdatesEnabled(False)
-        try:
-            self.table.setRowCount(len(equipments))
-            for row, equipment in enumerate(equipments):
-                self._populate_player_table_row(row, equipment)
-        finally:
-            self.table.setUpdatesEnabled(True)
-        self._update_user_data_status(len(equipments))
+        rows = [self._build_player_table_row(equipment) for equipment in equipments]
+        self._replace_player_table_rows(record_date, rows)
         if finished_callback is not None:
             finished_callback()
+
+    def _replace_player_table_rows(self, record_date: str, rows: List[List[QTableWidgetItem]]) -> None:
+        """整表写入期间暂停逐项测宽和行重排，结束时按原模式统一布局。"""
+        table = self.table
+        header = table.horizontalHeader()
+        auto_columns = [
+            column for column in range(table.columnCount())
+            if header.sectionResizeMode(column) == QHeaderView.ResizeMode.ResizeToContents
+        ]
+        updates = table.updatesEnabled()
+        sorting = table.isSortingEnabled()
+        table.setUpdatesEnabled(False)
+        try:
+            for column in auto_columns:
+                header.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
+            if sorting:
+                table.setSortingEnabled(False)
+            table.setRowCount(len(rows))
+            for row, items in enumerate(rows):
+                for column, item in enumerate(items):
+                    table.setItem(row, column, item)
+        except Exception:
+            table.setRowCount(0)
+            raise
+        finally:
+            if sorting:
+                table.setSortingEnabled(True)
+            for column in auto_columns:
+                header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
+            table.setUpdatesEnabled(updates)
+        self._active_user_record_date = record_date
+        self._update_user_data_status(len(rows))
 
     def refresh_library_table(
         self,
@@ -1674,12 +1767,13 @@ class UserDataPage(BasePage):
         if finished_callback is not None:
             finished_callback()
 
-    def _populate_player_table_row(self, row: int, equipment: Dict[str, object]) -> None:
-        """填充用户数据主表的一行。"""
+    def _build_player_table_row(self, equipment: Dict[str, object]) -> List[QTableWidgetItem]:
+        """先准备完整的一行，分批刷新取消时保留原表。"""
         phase = self._phase_from_public_data(str(equipment.get("equipment_id", "")))
         name_item = self._build_name_icon_item(equipment)
         name_item.setData(Qt.ItemDataRole.UserRole, str(equipment.get("equipment_id", "")))
-        self.table.setItem(row, 0, name_item)
+        name_item.setData(_RECORD_SNAPSHOT_ROLE, equipment.get("record_snapshot"))
+        items = [name_item]
         values = [
             equipment.get("rarity_name", "未知"),
             phase,
@@ -1690,7 +1784,8 @@ class UserDataPage(BasePage):
             item = QTableWidgetItem(str(value))
             if column >= 2:
                 item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.table.setItem(row, column + 1, item)
+            items.append(item)
+        return items
 
     def _populate_library_table_row(self, row: int, equipment: Dict[str, object]) -> None:
         """填充装备库表的一行。"""
@@ -1701,24 +1796,42 @@ class UserDataPage(BasePage):
         for column, value in enumerate([equipment.get("rarity_name", "未知"), phase], start=1):
             self.library_table.setItem(row, column, QTableWidgetItem(str(value)))
 
+    def _queue_player_table_refresh(self, delay: int, callback: Callable[[], None]) -> None:
+        """仅当前排队的回调有效，包括点击刷新后等待遮罩显示的阶段。"""
+        def run() -> None:
+            if self._pending_player_table_refresh is not run:
+                return
+            self._pending_player_table_refresh = None
+            callback()
+
+        self._pending_player_table_refresh = run
+        QTimer.singleShot(delay, run)
+
+    def _release_player_refresh_controls(self) -> None:
+        if self._player_refresh_button is not None:
+            self._player_refresh_button.setEnabled(True)
+            self._player_refresh_button = None
+            self.busy_overlay.hide_busy()
+
+    def _cancel_player_table_refresh(self) -> None:
+        if self._pending_player_table_refresh is not None:
+            self._pending_player_table_refresh = None
+            self._release_player_refresh_controls()
+
     def _populate_player_table_deferred(
         self,
+        record_date: str,
         equipments: List[Dict[str, object]],
         finished_callback: Optional[Callable[[], None]] = None,
     ) -> None:
         """分批填充用户数据主表，让等待动画在大表刷新期间保持响应。"""
-        self._player_table_refresh_generation += 1
-        generation = self._player_table_refresh_generation
-        self.table.setUpdatesEnabled(False)
-        self.table.setRowCount(len(equipments))
+        rows: List[List[QTableWidgetItem]] = []
 
-        def consume_chunk(start_index: int = 0) -> None:
-            if generation != self._player_table_refresh_generation:
-                return
+        def consume_chunk() -> None:
             try:
-                end_index = min(start_index + self._table_refresh_chunk_size, len(equipments))
-                for row in range(start_index, end_index):
-                    self._populate_player_table_row(row, equipments[row])
+                end_index = min(len(rows) + self._table_refresh_chunk_size, len(equipments))
+                for row in range(len(rows), end_index):
+                    rows.append(self._build_player_table_row(equipments[row]))
                 if not self.busy_overlay.isHidden():
                     self.busy_overlay.set_message(f"正在刷新用户数据表 {end_index}/{len(equipments)}，请稍候。")
                     self._log_local_refresh_progress(
@@ -1727,23 +1840,19 @@ class UserDataPage(BasePage):
                         f"正在分批导入用户数据表 {end_index}/{len(equipments)}。",
                     )
                 if end_index < len(equipments):
-                    self._pending_player_table_refresh = lambda next_index=end_index: consume_chunk(next_index)
-                    QTimer.singleShot(1, self._pending_player_table_refresh)
+                    self._queue_player_table_refresh(1, consume_chunk)
                     return
-                self.table.setUpdatesEnabled(True)
-                self._pending_player_table_refresh = None
-                self._update_user_data_status(len(equipments))
-                if finished_callback is not None:
-                    finished_callback()
+                self._replace_player_table_rows(record_date, rows)
             except Exception as exc:
-                self.table.setUpdatesEnabled(True)
-                self._pending_player_table_refresh = None
+                self._release_player_refresh_controls()
                 self.user_data_status_label.setText(f"用户数据表刷新失败：{exc}")
-                if finished_callback is not None:
-                    finished_callback()
+                get_logger().error(f"用户数据表刷新失败: {exc}")
+                return
+            self._release_player_refresh_controls()
+            if finished_callback is not None:
+                finished_callback()
 
-        self._pending_player_table_refresh = lambda: consume_chunk(0)
-        QTimer.singleShot(0, self._pending_player_table_refresh)
+        self._queue_player_table_refresh(0, consume_chunk)
 
     def _populate_library_table_deferred(
         self,
@@ -1808,6 +1917,7 @@ class UserDataPage(BasePage):
         equipment_name = item.text()
         if not equipment_id:
             return
+        snapshot = item.data(_RECORD_SNAPSHOT_ROLE)
         menu = QMenu(self.table)
         polish_equipment_context_menu(menu, self._active_theme_tokens())
         copy_action = menu.addAction("复制装备名称")
@@ -1819,9 +1929,13 @@ class UserDataPage(BasePage):
             self._copy_equipment_name(equipment_name, self.user_data_status_label)
             return
         if selected_action == edit_action:
-            equipment_count = self._table_int_value(self.table, row, 3)
-            fragment_count = self._table_int_value(self.table, row, 4)
-            self._edit_user_equipment_record(equipment_id, equipment_name, equipment_count, fragment_count)
+            if not isinstance(snapshot, RecordEditSnapshot):
+                self.user_data_status_label.setText("记录信息不完整，请刷新后重试。")
+                return
+            self._edit_user_equipment_record(
+                snapshot.equipment_id, snapshot.equipment_name, snapshot.equipment_count, snapshot.fragment_count,
+                snapshot=snapshot,
+            )
             return
         if selected_action != add_action:
             return
@@ -1883,6 +1997,8 @@ class UserDataPage(BasePage):
         equipment_name: str,
         equipment_count: int,
         fragment_count: int,
+        *,
+        snapshot: Optional[RecordEditSnapshot] = None,
     ) -> None:
         """
         打开用户数据装备记录编辑弹窗。
@@ -1896,71 +2012,55 @@ class UserDataPage(BasePage):
         使用示例：
             page._edit_user_equipment_record("S8-001", "试作型装备", 1, 20)
         """
+        snapshot = snapshot or RecordEditSnapshot.find_in_table(
+            self.table, equipment_id, equipment_name, equipment_count, fragment_count
+        )
+        if snapshot is None:
+            self.user_data_status_label.setText("记录信息已变化，请刷新后重试。")
+            return
         dialog = EquipmentCountEditDialog(
-            equipment_name,
-            equipment_count,
-            fragment_count,
+            snapshot.equipment_name,
+            snapshot.equipment_count,
+            snapshot.fragment_count,
             self._active_theme_tokens(),
             self,
         )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         new_equipment_count, new_fragment_count = dialog.values()
-        self._apply_user_equipment_record_update(
-            equipment_id,
-            equipment_name,
-            new_equipment_count,
-            new_fragment_count,
-        )
+        self._apply_user_equipment_record_update(snapshot, new_equipment_count, new_fragment_count)
 
     def _apply_user_equipment_record_update(
         self,
-        equipment_id: str,
-        equipment_name: str,
+        snapshot: RecordEditSnapshot,
         equipment_count: int,
         fragment_count: int,
     ) -> bool:
-        """
-        写入单件装备数量修改并刷新依赖页面。
-        输入：
-            equipment_id: 装备内部 ID。
-            equipment_name: 用户可见装备名称。
-            equipment_count: 新装备数，必须为非负整数。
-            fragment_count: 新碎片数，必须为非负整数。
-        输出：
-            bool: 写入成功返回 True。
-        使用示例：
-            ok = page._apply_user_equipment_record_update("S8-001", "试作型装备", 1, 20)
-        """
+        """只修改打开菜单时展示的日期和装备，成功后刷新关联页面。"""
         if not self._is_non_negative_integer(equipment_count) or not self._is_non_negative_integer(fragment_count):
             self.user_data_status_label.setText("修改失败：装备数和碎片数只能是 ≥ 0 的整数。")
             return False
-        record_date = self._active_user_record_date or QDate.currentDate().toString("yyyy-MM-dd")
         success = self.user_data_manager.update_record(
-            equipment_id,
+            snapshot.equipment_id,
             int(equipment_count),
             int(fragment_count),
-            record_date,
+            snapshot.record_date,
+            expected_name=snapshot.equipment_name,
+            expected_record=snapshot.expected_record,
         )
         if not success:
-            self.user_data_status_label.setText(f"修改失败：未能写入“{equipment_name}”的用户记录。")
+            self.user_data_status_label.setText(f"修改失败：{self.user_data_manager.last_save_error}。")
             return False
-        self.refresh_equipment_table()
-        self.user_data_status_label.setText(
-            f"已修改“{equipment_name}”：装备数 {int(equipment_count)}，碎片数 {int(fragment_count)}。"
-        )
+        message = f"已修改 {snapshot.record_date} “{snapshot.equipment_name}”：装备数 {equipment_count}，碎片数 {fragment_count}。"
+        try:
+            self.refresh_equipment_table()
+        except Exception as exc:
+            message += "记录已保存，表格刷新失败，请重新刷新。"
+            get_logger().error(f"保存后用户数据表刷新失败: {exc}")
+        self.user_data_status_label.setText(message)
         self._refresh_related_pages_after_user_record_edit("research_progress")
         self._refresh_related_pages_after_user_record_edit("trend")
         return True
-
-    @staticmethod
-    def _table_int_value(table: QTableWidget, row: int, column: int) -> int:
-        """从表格单元格安全读取非负整数。"""
-        item = table.item(row, column)
-        try:
-            return max(0, int(item.text() if item is not None else 0))
-        except (TypeError, ValueError):
-            return 0
 
     @staticmethod
     def _is_non_negative_integer(value: object) -> bool:
@@ -2103,11 +2203,13 @@ class UserDataPage(BasePage):
         使用示例：
             page._refresh_user_data_table_from_local()
         """
+        self._cancel_player_table_refresh()
         self._begin_local_refresh_log("user_table")
         self._log_local_refresh_progress("user_table", 0, "用户数据表刷新开始。")
         self.busy_overlay.show_busy("正在重新整理指挥官的装备账本，请稍候。")
         self.refresh_user_table_button.setEnabled(False)
-        QTimer.singleShot(30, self._perform_refresh_user_data_table_from_local)
+        self._player_refresh_button = self.refresh_user_table_button
+        self._queue_player_table_refresh(30, self._perform_refresh_user_data_table_from_local)
 
     def _perform_refresh_user_data_table_from_local(self) -> None:
         """执行用户数据主表的本地重载，并恢复按钮状态。"""
@@ -2117,15 +2219,13 @@ class UserDataPage(BasePage):
         except Exception as exc:
             get_logger().error(f"用户数据表刷新失败: {exc}")
             self.user_data_status_label.setText(f"用户数据表刷新失败：{exc}")
-            self.refresh_user_table_button.setEnabled(True)
-            self.busy_overlay.hide_busy()
+            self._release_player_refresh_controls()
 
     def _finish_user_data_table_refresh(self) -> None:
         """用户数据表分批刷新完成后恢复按钮和等待层。"""
         self._log_local_refresh_progress("user_table", 100, "用户数据表刷新完成。")
         self.user_data_status_label.setText(f"已刷新用户数据表：{self._user_data_status_summary()}")
-        self.refresh_user_table_button.setEnabled(True)
-        self.busy_overlay.hide_busy()
+        self._release_player_refresh_controls()
 
     def _begin_local_refresh_log(self, scope: str) -> None:
         """初始化一次本地刷新日志进度去重状态。"""
@@ -2160,7 +2260,7 @@ class UserDataPage(BasePage):
         if refresh_player_table:
             self.refresh_equipment_table()
 
-    def _update_library_from_crawler(self) -> None:
+    def _update_library_from_crawler(self, *, initial: bool = False) -> None:
         """
         调用 crawler 统一入口更新正式装备表。
         输入：
@@ -2177,15 +2277,23 @@ class UserDataPage(BasePage):
             "正在调用爬虫更新正式装备表。",
             cancel_supported=False,
         )
-        if not self.task_manager.start_task(spec, self.automation_bridge.run_crawler_update, self._on_library_crawler_finished):
+
+        def finished(result: object) -> None:
+            self._on_library_crawler_finished(result, initial=initial)
+
+        if not self.task_manager.start_task(spec, self.automation_bridge.run_crawler_update, finished):
             self.library_status_label.setText("已有长任务正在运行，请等待完成后再更新装备表。")
+            if initial:
+                self.window().offer_library_retry("已有任务正在运行，请稍后更新装备库。")
             return
+        if initial:
+            self.window().statusBar().showMessage("新档案已就绪，正在从碧蓝航线 Wiki 下载装备和科研资料。")
         self.library_status_label.setText("正在调用爬虫更新正式装备表，请稍候。")
         self.busy_overlay.show_busy("正在向资料库远征，装备情报下载中，请稍候。")
         self.update_library_button.setEnabled(False)
         self.refresh_library_button.setEnabled(False)
 
-    def _on_library_crawler_finished(self, result: object) -> None:
+    def _on_library_crawler_finished(self, result: object, *, initial: bool = False) -> None:
         """资料更新完成后刷新状态和按钮。"""
         self.busy_overlay.hide_busy()
         self.update_library_button.setEnabled(True)
@@ -2195,12 +2303,24 @@ class UserDataPage(BasePage):
         detail_text = str(read_bridge_result(result, "detail", ""))
         if success:
             detail = f" {detail_text}" if detail_text else ""
-            self.library_status_label.setText(f"{message}{detail} 请点击“刷新装备表”载入到当前界面。")
             self.window().refresh_data_dependent_pages(prefer_latest_phase=True)
+            if initial and self.view_stack.currentWidget() is self.library_view:
+                self.refresh_library_table()
+            if initial and not self.all_equipment_rows:
+                self.window().offer_library_retry("未读取到装备资料，请检查网络后重试。")
+                return
+            self.window().clear_library_retry()
+            if initial:
+                self.window().statusBar().showMessage(f"装备资料已更新，共 {len(self.all_equipment_rows)} 件装备。")
+            hint = "" if initial else " 请点击“刷新装备表”载入到当前界面。"
+            self.library_status_label.setText(f"{message}{detail}{hint}")
             QTimer.singleShot(0, lambda: self.refresh_library_button.setEnabled(True))
             QTimer.singleShot(0, lambda: self.update_library_button.setEnabled(True))
             return
         self.library_status_label.setText(f"{message} {detail_text}".strip())
+        if initial:
+            fallback = "可继续使用本地装备库。" if self.all_equipment_rows else "本地暂无装备资料，请联网后重试。"
+            self.window().offer_library_retry(f"Wiki 更新失败。{fallback}")
         QTimer.singleShot(0, lambda: self.refresh_library_button.setEnabled(True))
         QTimer.singleShot(0, lambda: self.update_library_button.setEnabled(True))
 
@@ -2265,8 +2385,11 @@ class UserDataPage(BasePage):
             if self.view_stack.currentWidget() is self.library_view:
                 self.refresh_library_table(deferred=True, finished_callback=self._finish_equipment_sources_refresh)
             else:
+                self._cancel_player_table_refresh()
+                self._player_refresh_button = self.refresh_library_button
                 self.refresh_equipment_table(deferred=True, finished_callback=self._finish_equipment_sources_refresh)
         except Exception as exc:
+            self._release_player_refresh_controls()
             self._on_equipment_sources_failed(str(exc))
 
     def _on_equipment_sources_failed(self, message: str) -> None:
@@ -2344,23 +2467,6 @@ class UserDataPage(BasePage):
         except (TypeError, ValueError):
             return 0
 
-    def _filtered_equipment_rows(self) -> List[Dict[str, object]]:
-        """
-        返回符合名称、稀有度和科研期筛选的装备行。
-        输入：
-            无。
-        输出：
-            List[dict]: 不包含内部字段展示逻辑的装备数据。
-        使用示例：
-            rows = page._filtered_equipment_rows()
-        """
-        return self._filter_equipment_rows(
-            self.search_input.text().strip(),
-            self.rarity_combo.currentData(),
-            self.phase_combo.currentData(),
-            self._player_equipment_rows(),
-        )
-
     def _filtered_library_rows(self) -> List[Dict[str, object]]:
         """返回符合装备库子页筛选条件的公开装备行。"""
         return self._filter_equipment_rows(
@@ -2370,27 +2476,27 @@ class UserDataPage(BasePage):
             self.all_equipment_rows,
         )
 
-    def _player_equipment_rows(self) -> List[Dict[str, object]]:
-        """
-        将当天用户记录合并到基础装备库行，供“用户数据”主表展示。
-        输入：
-            无。
-        输出：
-            List[dict]: 每行包含 equipment_count 与 fragment_count。
-        使用示例：
-            rows = page._player_equipment_rows()
-        """
+    def _filtered_equipment_rows(self) -> tuple[str, List[Dict[str, object]]]:
+        """按装备属性筛选，再用同一份用户记录生成展示数据和编辑快照。"""
         record_date, today_data = self.user_data_manager.get_today_or_latest_data()
-        self._active_user_record_date = record_date
+        filtered = self._filter_equipment_rows(
+            self.search_input.text().strip(),
+            self.rarity_combo.currentData(),
+            self.phase_combo.currentData(),
+        )
         rows: List[Dict[str, object]] = []
-        for equipment in self.all_equipment_rows:
+        for equipment in filtered:
             equipment_id = str(equipment.get("equipment_id", ""))
             record = today_data.get(equipment_id, {})
             row = dict(equipment)
             row["equipment_count"] = self._display_count(record, "equipment_count")
             row["fragment_count"] = self._display_count(record, "fragment_count")
+            row["record_snapshot"] = RecordEditSnapshot(
+                record_date, equipment_id, str(equipment.get("name", "")),
+                row["equipment_count"], row["fragment_count"], equipment_id in today_data,
+            )
             rows.append(row)
-        return rows
+        return record_date, rows
 
     def _filter_equipment_rows(
         self,
@@ -2727,7 +2833,7 @@ class ResearchProgressPage(BasePage):
 
     def refresh_phase_selection_options(self, prefer_latest: bool = False) -> bool:
         """
-        重新装载科研进度页的期数下拉框。
+        重新装载期数选项并按最新记录刷新选中期的进度。
         输入：
             prefer_latest: 是否在刷新后强制切换到最新可用科研期。
         输出：
@@ -2741,6 +2847,7 @@ class ResearchProgressPage(BasePage):
         if has_phases and (prefer_latest or current_phase != previous_phase):
             self._sync_target_from_config()
             self._sync_start_date_from_config()
+        if has_phases:
             self.refresh_progress()
         return has_phases
 
@@ -2768,10 +2875,18 @@ class ResearchProgressPage(BasePage):
             self.notice_label.setVisible(True)
             return
         phase_number = self.phase_combo.currentData()
+        record_date, records = get_user_data_manager().get_today_or_latest_data()
         progress = self.progress_analyzer.get_phase_progress(
             int(phase_number or 0),
+            input_data=records,
             rainbow_target_count=int(self.target_combo.currentData() or 2),
         )
+        for row in progress.get("equipment_rows", []):
+            equipment_id = str(row["equipment_id"])
+            row["record_snapshot"] = RecordEditSnapshot(
+                record_date, equipment_id, str(row["equipment_name"]),
+                row["equipment_count"], row["fragment_count"], equipment_id in records,
+            )
         self._update_notice(progress)
         self._update_summary(progress)
         self._update_research_day()
@@ -3005,6 +3120,7 @@ class ResearchProgressPage(BasePage):
         item.setToolTip(str(row.get("slot_name", "")))
         item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         item.setData(Qt.ItemDataRole.UserRole, str(row.get("equipment_id", "")))
+        item.setData(_RECORD_SNAPSHOT_ROLE, row.get("record_snapshot"))
         return item
 
     def _show_progress_table_context_menu(self, position: object) -> None:
@@ -3029,6 +3145,7 @@ class ResearchProgressPage(BasePage):
             self.notice_label.setText("该装备位暂无可修改的装备数据，请先更新装备表。")
             self.notice_label.setVisible(True)
             return
+        snapshot = item.data(_RECORD_SNAPSHOT_ROLE)
         menu = QMenu(self.progress_table)
         polish_equipment_context_menu(menu, self._active_theme_tokens())
         copy_action = menu.addAction("复制装备名称")
@@ -3042,9 +3159,14 @@ class ResearchProgressPage(BasePage):
             self.notice_label.setVisible(True)
             return
         if selected_action == edit_action:
-            equipment_count = self._table_int_value(self.progress_table, row, 3)
-            fragment_count = self._table_int_value(self.progress_table, row, 2)
-            self._edit_progress_equipment_record(equipment_id, equipment_name, equipment_count, fragment_count)
+            if not isinstance(snapshot, RecordEditSnapshot):
+                self.notice_label.setText("记录信息不完整，请刷新后重试。")
+                self.notice_label.setVisible(True)
+                return
+            self._edit_progress_equipment_record(
+                snapshot.equipment_id, snapshot.equipment_name, snapshot.equipment_count, snapshot.fragment_count,
+                snapshot=snapshot,
+            )
             return
         if selected_action == add_action:
             self._confirm_add_progress_equipment_to_trend(equipment_id, equipment_name)
@@ -3055,6 +3177,8 @@ class ResearchProgressPage(BasePage):
         equipment_name: str,
         equipment_count: int,
         fragment_count: int,
+        *,
+        snapshot: Optional[RecordEditSnapshot] = None,
     ) -> None:
         """
         打开科研进度装备记录编辑弹窗。
@@ -3068,74 +3192,57 @@ class ResearchProgressPage(BasePage):
         使用示例：
             page._edit_progress_equipment_record("S8-001", "试作型装备", 1, 20)
         """
+        snapshot = snapshot or RecordEditSnapshot.find_in_table(
+            self.progress_table, equipment_id, equipment_name, equipment_count, fragment_count
+        )
+        if snapshot is None:
+            self.notice_label.setText("记录信息已变化，请刷新后重试。")
+            self.notice_label.setVisible(True)
+            return
         dialog = EquipmentCountEditDialog(
-            equipment_name,
-            equipment_count,
-            fragment_count,
+            snapshot.equipment_name,
+            snapshot.equipment_count,
+            snapshot.fragment_count,
             self._active_theme_tokens(),
             self,
         )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         new_equipment_count, new_fragment_count = dialog.values()
-        self._apply_progress_equipment_record_update(
-            equipment_id,
-            equipment_name,
-            new_equipment_count,
-            new_fragment_count,
-        )
+        self._apply_progress_equipment_record_update(snapshot, new_equipment_count, new_fragment_count)
 
     def _apply_progress_equipment_record_update(
         self,
-        equipment_id: str,
-        equipment_name: str,
+        snapshot: RecordEditSnapshot,
         equipment_count: int,
         fragment_count: int,
     ) -> bool:
-        """
-        写入科研进度页单件装备数量修改。
-        输入：
-            equipment_id: 装备内部 ID。
-            equipment_name: 用户可见装备名称。
-            equipment_count: 新装备数，必须为非负整数。
-            fragment_count: 新碎片数，必须为非负整数。
-        输出：
-            bool: 写入成功返回 True。
-        使用示例：
-            ok = page._apply_progress_equipment_record_update("S8-001", "试作型装备", 1, 20)
-        """
+        """按科研进度表的原日期和原记录保存，不重新选择最新日期。"""
         if not self._is_non_negative_integer(equipment_count) or not self._is_non_negative_integer(fragment_count):
             self.notice_label.setText("修改失败：装备数和碎片数只能是 ≥ 0 的整数。")
             self.notice_label.setVisible(True)
             return False
-        record_date, _record_data = get_user_data_manager().get_today_or_latest_data()
-        success = get_user_data_manager().update_record(
-            equipment_id,
+        manager = get_user_data_manager()
+        success = manager.update_record(
+            snapshot.equipment_id,
             int(equipment_count),
             int(fragment_count),
-            record_date,
+            snapshot.record_date,
+            expected_name=snapshot.equipment_name,
+            expected_record=snapshot.expected_record,
         )
         if not success:
-            self.notice_label.setText(f"修改失败：未能写入“{equipment_name}”的用户记录。")
+            self.notice_label.setText(f"修改失败：{manager.last_save_error}。")
             self.notice_label.setVisible(True)
             return False
         self.refresh_progress()
         self.notice_label.setText(
-            f"已修改“{equipment_name}”：装备数 {int(equipment_count)}，碎片数 {int(fragment_count)}。"
+            f"已修改 {snapshot.record_date} “{snapshot.equipment_name}”：装备数 {equipment_count}，碎片数 {fragment_count}。"
         )
         self.notice_label.setVisible(True)
         self._refresh_related_pages_after_user_record_edit("user_data")
         self._refresh_related_pages_after_user_record_edit("trend")
         return True
-
-    @staticmethod
-    def _table_int_value(table: QTableWidget, row: int, column: int) -> int:
-        """从表格单元格安全读取非负整数。"""
-        item = table.item(row, column)
-        try:
-            return max(0, int(item.text() if item is not None else 0))
-        except (TypeError, ValueError):
-            return 0
 
     @staticmethod
     def _is_non_negative_integer(value: object) -> bool:
@@ -5085,6 +5192,14 @@ class MainWindow(QMainWindow):
         if hasattr(self, "task_drawer"):
             self.task_drawer.fit_to_parent()
 
+    def closeEvent(self, event: QCloseEvent) -> None:
+        """避免应用退出时销毁正在同步装备资料的工作线程。"""
+        if get_gui_task_manager().is_running("library_crawler_update"):
+            event.ignore()
+            self.statusBar().showMessage("装备资料正在更新，请在任务结束后关闭窗口。")
+            return
+        super().closeEvent(event)
+
     def _build_navigation_panel(self) -> QWidget:
         """构建左侧导航栏。"""
         panel = QWidget()
@@ -5256,6 +5371,55 @@ class MainWindow(QMainWindow):
         status = QStatusBar()
         status.showMessage("港区系统待命，P1 GUI 页面骨架已加载")
         self.setStatusBar(status)
+        self.library_retry_button: Optional[QPushButton] = None
+
+    def offer_library_retry(self, message: str) -> None:
+        self.statusBar().showMessage(message)
+        if self.library_retry_button is None:
+            self.library_retry_button = QPushButton("重试 Wiki 更新")
+            self.library_retry_button.clicked.connect(self._start_initial_library_update)
+            self.statusBar().addPermanentWidget(self.library_retry_button)
+        self.library_retry_button.show()
+
+    def clear_library_retry(self) -> None:
+        if self.library_retry_button is not None:
+            self.library_retry_button.hide()
+
+    def _start_initial_library_update(self) -> None:
+        self.clear_library_retry()
+        self.pages["user_data"]._update_library_from_crawler(initial=True)
+
+    def initialize_user_profile(self) -> None:
+        """只在 GUI 启动入口检查档案。已有记录和已确认的空档案均可直接使用。"""
+        data_dir = PathManager.get_data_dir()
+        state = get_history_state(data_dir)
+        if state == HistoryState.READY:
+            if not self.pages["user_data"].all_equipment_rows:
+                self.statusBar().showMessage("已找到历史记录，但装备库缺失。请恢复与历史记录配套的装备库。")
+            return
+        if state == HistoryState.EMPTY:
+            if not self.pages["user_data"].all_equipment_rows:
+                self.offer_library_retry("本地暂无装备资料，请联网后更新。")
+            return
+        if state not in (HistoryState.MISSING, HistoryState.UNVERIFIED):
+            self.statusBar().showMessage(str(state))
+            return
+        choice = QMessageBox.question(
+            self, "首次使用",
+            "没有找到玩家记录。是否创建新档案并从碧蓝航线 Wiki 更新装备资料？\n"
+            "所有装备数和碎片数初始为 0。已有存档请选“否”，恢复 data/user_records 后重新启动。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if choice != QMessageBox.StandardButton.Yes:
+            self.statusBar().showMessage("未创建新档案。请恢复原记录，或重启后确认首次使用。")
+            return
+        try:
+            confirm_empty_history(data_dir, new_install=state == HistoryState.MISSING)
+        except (OSError, ValueError) as exc:
+            self.statusBar().showMessage(f"无法创建新档案，请检查记录后重试。{exc}")
+            return
+        self._start_initial_library_update()
 
     def add_equipment_to_trend(self, equipment_id: str, equipment_name: str) -> None:
         """
@@ -5436,6 +5600,7 @@ def run_gui(argv: Optional[Sequence[str]] = None) -> int:
         app = QApplication(list(argv) if argv is not None else sys.argv)
     window = MainWindow()
     window.show()
+    QTimer.singleShot(0, window.initialize_user_profile)
     if owns_app:
         return int(app.exec())
     return 0

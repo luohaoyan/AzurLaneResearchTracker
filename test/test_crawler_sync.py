@@ -73,6 +73,7 @@ def test_sync_latest_merges_equipment_research_and_special_rows(tmp_path: Path) 
         [
             {"equipment_id": "G0001", "name": "BR.810 剑鱼", "rarity_id": "4", "type": "战斗机"},
             {"equipment_id": "G0002", "name": "B-13", "rarity_id": "4", "type": "轻巡炮"},
+            {"equipment_id": "S1-002", "name": "一期专属", "rarity_id": "4", "type": "设备"},
             {"equipment_id": "G0099", "name": "旧装备", "rarity_id": "1", "type": "测试"},
         ],
     )
@@ -168,7 +169,7 @@ def test_sync_latest_merges_equipment_research_and_special_rows(tmp_path: Path) 
 
     assert result.backup_dir.exists()
     assert result.workspace_dir.exists()
-    assert [row["equipment_id"] for row in library_rows] == ["S0-001", "S1-001", "G0001", "G0002", "G0005", "G0099"]
+    assert [row["equipment_id"] for row in library_rows] == ["S0-001", "S1-001", "S1-002", "G0001", "G0002", "G0005", "G0099"]
     assert [row["equipment_id"] for row in image_rows] == ["S0-001", "S1-001", "G0005", "G0099"]
     assert phase_rows[0]["equipment_list"] == "S0-001"
     assert phase_rows[1]["equipment_list"] == "S1-001,S1-002"
@@ -181,13 +182,14 @@ def test_sync_latest_merges_equipment_research_and_special_rows(tmp_path: Path) 
 
     manifest_path = result.workspace_dir / "crawler_sync_manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    assert manifest["equipment_count"] == 6
+    assert manifest["equipment_count"] == 7
     assert manifest["image_count"] == 4
     assert manifest["phase_count"] == 2
     assert manifest["copied_image_count"] == 3
 
 
-def test_sync_normalizes_brace_noise_before_matching_research_ids(tmp_path: Path) -> None:
+@pytest.mark.parametrize("existing", [False, True], ids=["new-clean-name", "reject-existing-G0047"])
+def test_sync_normalizes_brace_noise_before_matching_research_ids(tmp_path: Path, existing: bool) -> None:
     """科研名称里即使带着右花括号，归一化后也应能正确对齐到 S 期数 ID。"""
     project_root = tmp_path / "project"
     data_root = project_root / "data"
@@ -200,14 +202,14 @@ def test_sync_normalizes_brace_noise_before_matching_research_ids(tmp_path: Path
         ["equipment_id", "name", "rarity_id", "type"],
         [
             {"equipment_id": "G0047", "name": "试作型双联装127mm主炮Mle1948#T0", "rarity_id": "4", "type": "驱逐炮"},
-        ],
+        ] if existing else [],
     )
     _write_csv(
         data_root / "equipment_images.csv",
         ["equipment_id", "image_path"],
         [
             {"equipment_id": "G0047", "image_path": "images/elite/G0047.jpg"},
-        ],
+        ] if existing else [],
     )
 
     _write_csv(
@@ -260,6 +262,12 @@ def test_sync_normalizes_brace_noise_before_matching_research_ids(tmp_path: Path
         workdir_root=workdir_root,
     )
 
+    if existing:
+        before = {p: p.read_bytes() for p in data_root.glob("*.csv")}
+        with pytest.raises(ValueError, match="G0047 -> S9-003"):
+            synchronizer.sync(workspace_name="20260710_080000")
+        assert {p: p.read_bytes() for p in data_root.glob("*.csv")} == before
+        return
     result = synchronizer.sync(workspace_name="20260710_080000")
     library_rows = _read_rows(result.equipment_library_path)
     image_rows = _read_rows(result.equipment_images_path)
@@ -271,46 +279,45 @@ def test_sync_normalizes_brace_noise_before_matching_research_ids(tmp_path: Path
 
 
 
-def test_sync_updates_special_equipment_ids_from_latest_library_rows(tmp_path: Path) -> None:
-    """special_equipment.csv ?????????????? equipment_id ???? ID?"""
+@pytest.mark.parametrize("renumber", [False, True], ids=["stable-library", "reject-renumber"])
+def test_sync_updates_special_equipment_ids_from_latest_library_rows(tmp_path: Path, renumber: bool) -> None:
+    """允许按中文型号校正特殊表，不允许正式装备整体改号。"""
     project_root = tmp_path / "project"
     data_root = project_root / "data"
     workdir_root = project_root / "workdir"
     equipment_run_dir = workdir_root / "crawler" / "runs" / "20260710_130000"
     research_run_dir = workdir_root / "crawler" / "research" / "runs" / "20260710_140000"
+    ids = ["G0001", "G0002", "G0003"] if renumber else ["G0182", "G0042", "G0155"]
 
     _write_csv(
         data_root / "equipment_library.csv",
         ["equipment_id", "name", "rarity_id", "type"],
         [
-            {"equipment_id": "G0001", "name": "BR.810 ??", "rarity_id": "4", "type": "???"},
-            {"equipment_id": "G0002", "name": "B-13 ???130mm??B-2LM#T3", "rarity_id": "4", "type": "???"},
-            {"equipment_id": "G0003", "name": "F6F???(HVAR???)#T0", "rarity_id": "4", "type": "???"},
+            {"equipment_id": ids[0], "name": "BR.810#T0", "rarity_id": "4", "type": "鱼雷机"},
+            {"equipment_id": ids[1], "name": "B-13 双联装130mm主炮B-2LM#T3", "rarity_id": "4", "type": "驱逐炮"},
+            {"equipment_id": ids[2], "name": "F6F地狱猫(HVAR搭载型)#T0", "rarity_id": "4", "type": "战斗机"},
         ],
     )
     _write_csv(
         data_root / "equipment_images.csv",
         ["equipment_id", "image_path"],
         [
-            {"equipment_id": "G0001", "image_path": "images/super_rare/G0001.jpg"},
-            {"equipment_id": "G0002", "image_path": "images/super_rare/G0002.jpg"},
-            {"equipment_id": "G0003", "image_path": "images/super_rare/G0003.jpg"},
+            {"equipment_id": eid, "image_path": f"data/images/super_rare/{eid}.jpg"} for eid in ids
         ],
     )
     _write_csv(
         data_root / "research_phases.csv",
         ["phase_number", "name", "equipment_list"],
         [
-            {"phase_number": "1", "name": "???", "equipment_list": "S1-001"},
         ],
     )
     _write_csv(
         data_root / "special_equipment.csv",
         ["equipment_id", "equipment_name", "notes"],
         [
-            {"equipment_id": "G0001", "equipment_name": "BR.810 ??(810??)", "notes": "special"},
-            {"equipment_id": "G0002", "equipment_name": "B-13", "notes": "special"},
-            {"equipment_id": "g1", "equipment_name": "F6F???(HVAR???)", "notes": "special"},
+            {"equipment_id": "G0001", "equipment_name": "BR.810 剑鱼(810中队)", "notes": "剑鱼"},
+            {"equipment_id": "G0002", "equipment_name": "双联装130mm主炮B-2LMT3", "notes": "特殊金装"},
+            {"equipment_id": "G0151", "equipment_name": "F6F地狱猫(HVAR搭载型)", "notes": "搭载型"},
         ],
     )
 
@@ -318,9 +325,9 @@ def test_sync_updates_special_equipment_ids_from_latest_library_rows(tmp_path: P
         equipment_run_dir / "manifests" / "equipment_library_stage.csv",
         ["equipment_id", "name", "rarity_id", "type"],
         [
-            {"equipment_id": "G0182", "name": "BR.810#T0", "rarity_id": "4", "type": "???"},
-            {"equipment_id": "G0042", "name": "B-13 ???130mm??B-2LM#T3", "rarity_id": "4", "type": "???"},
-            {"equipment_id": "G0155", "name": "F6F???(HVAR???)#T0", "rarity_id": "4", "type": "???"},
+            {"equipment_id": "G0182", "name": "BR.810#T0", "rarity_id": "4", "type": "鱼雷机"},
+            {"equipment_id": "G0042", "name": "B-13 双联装130mm主炮B-2LM#T3", "rarity_id": "4", "type": "驱逐炮"},
+            {"equipment_id": "G0155", "name": "F6F地狱猫(HVAR搭载型)#T0", "rarity_id": "4", "type": "战斗机"},
         ],
     )
     _write_csv(
@@ -340,14 +347,12 @@ def test_sync_updates_special_equipment_ids_from_latest_library_rows(tmp_path: P
         research_run_dir / "manifests" / "research_phases_stage.csv",
         ["phase_number", "name", "equipment_list"],
         [
-            {"phase_number": "1", "name": "???", "equipment_list": "S1-001"},
         ],
     )
     _write_csv(
         research_run_dir / "manifests" / "research_equipment_stage.csv",
         ["equipment_id", "name", "phase_number", "phase_name", "source_scope", "order_index"],
         [
-            {"equipment_id": "S1-001", "name": "????", "phase_number": "1", "phase_name": "???", "source_scope": "phase", "order_index": "1"},
         ],
     )
 
@@ -370,6 +375,12 @@ def test_sync_updates_special_equipment_ids_from_latest_library_rows(tmp_path: P
         workdir_root=workdir_root,
     )
 
+    if renumber:
+        before = {p: p.read_bytes() for p in data_root.rglob("*") if p.is_file()}
+        with pytest.raises(ValueError, match="G0001 -> G0182.*G0002 -> G0042.*G0003 -> G0155"):
+            synchronizer.sync(workspace_name="20260710_150000")
+        assert {p: p.read_bytes() for p in data_root.rglob("*") if p.is_file()} == before
+        return
     synchronizer.sync(workspace_name="20260710_150000")
 
     special_rows = _read_rows(data_root / "special_equipment.csv")
@@ -426,14 +437,12 @@ def test_sync_atomic_write_keeps_formal_tables_when_replace_fails(tmp_path: Path
         research_run_dir / "manifests" / "research_phases_stage.csv",
         ["phase_number", "name", "equipment_list"],
         [
-            {"phase_number": "1", "name": "第一期", "equipment_list": "S1-001"},
         ],
     )
     _write_csv(
         research_run_dir / "manifests" / "research_equipment_stage.csv",
         ["equipment_id", "name", "phase_number", "phase_name", "source_scope", "order_index"],
         [
-            {"equipment_id": "S1-001", "name": "一期装备", "phase_number": "1", "phase_name": "第一期", "source_scope": "phase", "order_index": "1"},
         ],
     )
 
@@ -526,14 +535,12 @@ def test_sync_preserves_missing_formal_rows_from_existing_tables(tmp_path: Path)
         research_run_dir / "manifests" / "research_phases_stage.csv",
         ["phase_number", "name", "equipment_list"],
         [
-            {"phase_number": "1", "name": "第一期", "equipment_list": "S1-001"},
         ],
     )
     _write_csv(
         research_run_dir / "manifests" / "research_equipment_stage.csv",
         ["equipment_id", "name", "phase_number", "phase_name", "source_scope", "order_index"],
         [
-            {"equipment_id": "S1-001", "name": "一期装备", "phase_number": "1", "phase_name": "第一期", "source_scope": "phase", "order_index": "1"},
         ],
     )
 
@@ -628,14 +635,12 @@ def test_sync_updates_special_equipment_ids_by_name_after_basic_tables(tmp_path:
         research_run_dir / "manifests" / "research_phases_stage.csv",
         ["phase_number", "name", "equipment_list"],
         [
-            {"phase_number": "1", "name": "第一期", "equipment_list": "S1-001"},
         ],
     )
     _write_csv(
         research_run_dir / "manifests" / "research_equipment_stage.csv",
         ["equipment_id", "name", "phase_number", "phase_name", "source_scope", "order_index"],
         [
-            {"equipment_id": "S1-001", "name": "一期装备", "phase_number": "1", "phase_name": "第一期", "source_scope": "phase", "order_index": "1"},
         ],
     )
 

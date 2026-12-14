@@ -13,7 +13,7 @@
 ║   欧非值的等级线划在哪里。所有计算模块都来这本手册查规则。        ║
 ║                                                                  ║
 ║   【数据来源】                                                    ║
-║   ① config/games/azur_lane.json → fragment_equivalents + luck_levels  ║
+║   ① config/games/azur_lane.json → fragment_equivalents + luck_messages ║
 ║   ② data/special_equipment.csv  → 特殊装备 ID 列表                ║
 ║   ③ data/research_phases.csv    → 科研装备 ID 列表（判断是否为科研装备）║
 ║                                                                  ║
@@ -52,13 +52,17 @@ class FormulaManager:
     }
 
     # ── 默认欧非值阈值 ──
-    DEFAULT_LUCK_LEVELS: Dict[str, float] = {
-        "极欧": 2.0,    # 欧非值 >= 2.0 → 极欧
-        "较欧": 1.3,    # 欧非值 >= 1.3 → 较欧
-        "正常": 0.7,    # 欧非值 >  0.7 → 正常
-        "较非": 0.4,    # 欧非值 >  0.4 → 较非
-        "极非": 0.0,    # 欧非值 <= 0.4 → 极非
-    }
+    DEFAULT_LUCK_MESSAGES = [
+        (0, 0, "天呐，你已经非到不可理喻的地步了,地球上真的有这么非的人吗"),
+        (1, 80, "你就是究极非酋本人了，请问您有什么特别感想没"),
+        (81, 120, "浓郁的非酋气息正不断从你身体里涌现，你好非"),
+        (121, 160, "其实吧，你也就洒洒水一般非酋罢了，比你非的人也不少"),
+        (161, 240, "一般的感觉怎么样呢？其实还算挺好的"),
+        (241, 280, "还算小欧，不错嘛"),
+        (281, 320, "这已经不是一点欧了，必须出重拳"),
+        (321, 399, "答应我别再偷了好吗"),
+        (400, 400, "额,虽然我知道你想证明自己很欧, 但是乱填数据真的不好"),
+    ]
 
     def __new__(cls, *args, **kwargs):
         """单例模式：全局唯一公式管理器"""
@@ -72,8 +76,8 @@ class FormulaManager:
         self.logger = get_logger()
         # ── 碎片等值映射 ──
         self._equivalents: Dict[str, int] = {}
-        # ── 欧非值等级阈值 ──
-        self._luck_levels: Dict[str, float] = {}
+        # ── 欧非值排名消息区间 ──
+        self._luck_levels: List[tuple[int, int, str]] = []
         # ── 科研装备 ID 集合（从 research_phases.csv 动态提取）──
         self._research_equipment_ids: set = set()
         # ── 特殊装备 ID 集合（由外部注入，延迟加载）──
@@ -124,7 +128,7 @@ class FormulaManager:
 
     def _load_from_config(self):
         """【内部】从 config/games/azur_lane.json 加载计算公式配置
-        加载的内容包括: fragment_equivalents(碎片等值映射) 和 luck_levels(欧非值阈值)
+        加载的内容包括: fragment_equivalents(碎片等值映射) 和 luck_messages(欧非排名区间消息)
         如果 JSON 中不存在则使用默认值"""
         try:
             config = get_config_loader().get_game_config("azur_lane")
@@ -138,19 +142,31 @@ class FormulaManager:
                 for key, val in json_equivs.items():
                     self._equivalents[key] = int(val)
 
-            # ── 加载欧非值阈值 ──
-            self._luck_levels = dict(self.DEFAULT_LUCK_LEVELS)
-            json_levels = calc_config.get("luck_levels", {})
-            if json_levels:
-                self._luck_levels.clear()
-                for level_name, threshold in json_levels.items():
-                    self._luck_levels[level_name] = float(threshold)
+            # ── 加载欧非值排名消息区间 ──
+            self._luck_levels = self._parse_luck_messages(calc_config.get("luck_messages", []))
 
             self.logger.debug(f"已加载配置: equivalents={self._equivalents}, luck_levels={self._luck_levels}")
         except Exception as e:
             self.logger.error(f"加载计算公式配置失败: {e}，使用默认值")
             self._equivalents = dict(self.DEFAULT_EQUIVALENTS)
-            self._luck_levels = dict(self.DEFAULT_LUCK_LEVELS)
+            self._luck_levels = list(self.DEFAULT_LUCK_MESSAGES)
+
+    def _parse_luck_messages(self, json_messages: Any) -> List[tuple[int, int, str]]:
+        """把 luck_messages JSON 数组转换成内部使用的排名区间元组列表。"""
+        parsed_messages: List[tuple[int, int, str]] = []
+        if isinstance(json_messages, list):
+            for item in json_messages:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    min_rank = int(item.get("min", 0))
+                    max_rank = int(item.get("max", min_rank))
+                    message = str(item.get("message", "")).strip()
+                except (TypeError, ValueError):
+                    continue
+                if message:
+                    parsed_messages.append((min_rank, max_rank, message))
+        return parsed_messages or list(self.DEFAULT_LUCK_MESSAGES)
 
     def _build_research_id_set(self):
         """【内部】从 ResearchManager 的 research_phases.csv 提取所有科研装备 ID
@@ -324,29 +340,11 @@ class FormulaManager:
             self.logger.info(f"已更新等值: {key} = {value}")
         return success
 
-    def set_luck_level(self, level_name: str, threshold: float) -> bool:
-        """✏️ 修改欧非值等级阈值，并持久化写入 azur_lane.json
-        
-        Args:
-            level_name: 等级名称 ("极欧", "较欧", "正常", "较非", "极非")
-            threshold: 新阈值
-        
-        Returns:
-            True 表示修改成功，False 表示失败
-        """
-        level_name = level_name.strip()
-        if not level_name:
-            return False
-        self._luck_levels[level_name] = float(threshold)
-        success = self._save_to_config()
-        if success:
-            self.logger.info(f"已更新欧非值阈值: {level_name} = {threshold}")
-        return success
 
     def reset_to_defaults(self) -> bool:
         """🔄 将所有公式恢复为默认值，并持久化"""
         self._equivalents = dict(self.DEFAULT_EQUIVALENTS)
-        self._luck_levels = dict(self.DEFAULT_LUCK_LEVELS)
+        self._luck_levels = list(self.DEFAULT_LUCK_MESSAGES)
         self._special_equipment_ids = None  # 清除缓存，下次重新加载
         success = self._save_to_config()
         if success:
@@ -361,7 +359,10 @@ class FormulaManager:
             if "calculations" not in game_config:
                 game_config["calculations"] = {}
             game_config["calculations"]["fragment_equivalents"] = dict(self._equivalents)
-            game_config["calculations"]["luck_levels"] = dict(self._luck_levels)
+            game_config["calculations"]["luck_messages"] = [
+                {"min": lo, "max": hi, "message": msg}
+                for lo, hi, msg in self._luck_levels
+            ]
             config_loader.save_config("games", "azur_lane", game_config)
             self.logger.debug("已保存公式配置到 azur_lane.json")
             return True
@@ -396,40 +397,31 @@ class FormulaManager:
     # ══════════════════════════════════════════════════════════════
 
     def get_luck_levels(self) -> List[Dict[str, Any]]:
-        """📊 获取欧非值等级阈值列表（按阈值从高到低排序）
+        """📊 获取欧非值排名区间列表
         
         Returns:
-            [{"level": "极欧", "threshold": 2.0}, {"level": "较欧", "threshold": 1.3}, ...]
+            [{"min": 0, "max": 0, "message": "天呐..."}, {"min": 1, "max": 80, "message": "..."}, ...]
         """
         if not self._luck_levels:
             self._load_from_config()
-        # 按阈值从高到低排序
-        sorted_levels = sorted(self._luck_levels.items(), key=lambda x: x[1], reverse=True)
-        return [{"level": name, "threshold": val} for name, val in sorted_levels]
+        return [{"min": lo, "max": hi, "message": msg} for lo, hi, msg in self._luck_levels]
 
-    def get_luck_level_name(self, luck_value: float) -> str:
-        """🏷️ 根据欧非值数字返回对应的等级名称
+    def get_luck_level_name(self, rank: int) -> str:
+        """🏷️ 根据欧非排名返回对应的等级消息
         
         Args:
-            luck_value: 欧非值（浮点数）
+            rank: 欧非排名 (0~400 的整数)
         
         Returns:
-            等级名称 ("极欧" / "较欧" / "正常" / "较非" / "极非")
-        
-        判定逻辑（按阈值从高到低遍历，第一个满足条件的即为结果）:
-            value >= 2.0 → "极欧"
-            value >= 1.3 → "较欧"
-            value >  0.7 → "正常"
-            value >  0.4 → "较非"
-            否则        → "极非"
+            对应的等级消息，如 "还算小欧，不错嘛"
+            未匹配时返回 "未知"
         """
-        # 按阈值从高到低排序，依次判断
-        sorted_levels = sorted(self._luck_levels.items(), key=lambda x: x[1], reverse=True)
-        for level_name, threshold in sorted_levels:
-            if luck_value >= threshold:
-                return level_name
-        # 理论上不会走到这里（极非的阈值是 0.0），但兜底返回
-        return list(self._luck_levels.keys())[-1] if self._luck_levels else "未知"
+        if not self._luck_levels:
+            self._load_from_config()
+        for lo, hi, msg in self._luck_levels:
+            if lo <= rank <= hi:
+                return msg
+        return "未知"
 
     def get_equivalents(self) -> Dict[str, int]:
         """📋 获取当前全部碎片等值映射（返回副本）"""

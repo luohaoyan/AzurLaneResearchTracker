@@ -7,6 +7,9 @@ import json
 import os
 import shutil
 import time
+from copy import deepcopy
+from tempfile import NamedTemporaryFile
+from threading import RLock
 from typing import Any, Dict, List, Optional
 from .logger import get_logger
 from .path_manager import PathManager
@@ -20,6 +23,7 @@ class ConfigLoader:
     """配置加载器 - 管理所有配置文件"""
 
     _instance = None
+    _config_lock = RLock()
 
     def __new__(cls, *args, **kwargs):
         if not cls._instance:
@@ -226,13 +230,16 @@ class ConfigLoader:
             config_name: 配置名称，如 'mumu', 'azur_lane'
 
         Returns:
-            配置字典
+            独立的配置副本，修改后需调用 save_config 才会生效。
         """
-        cache_key = f"{config_type}/{config_name}" if config_name else config_type
+        cache_key = f"{config_type}/{config_name}" if config_type and config_name else config_type or config_name
+        with self._config_lock:
+            if cache_key not in self.cache:
+                self._load_config(config_type, config_name, cache_key)
+            return deepcopy(self.cache.get(cache_key, {}))
 
-        # 检查缓存
-        if cache_key in self.cache:
-            return self.cache[cache_key]
+    def _load_config(self, config_type: str, config_name: Optional[str], cache_key: str) -> None:
+        """在配置锁内加载缓存，避免旧读操作覆盖刚提交的配置。"""
 
         try:
             if config_name:
@@ -244,7 +251,7 @@ class ConfigLoader:
 
             if not os.path.exists(config_path):
                 self.logger.warning(f"配置文件不存在: {config_path}")
-                return {}
+                return
 
             with open(config_path, 'r', encoding='utf-8') as f:
                 config_data = json.load(f)
@@ -253,11 +260,8 @@ class ConfigLoader:
             self.cache[cache_key] = config_data
             self.logger.debug(f"已加载配置: {cache_key}")
 
-            return config_data
-
         except Exception as e:
             self.logger.error(f"加载配置失败 {cache_key}: {e}")
-            return {}
 
     def save_config(self, config_type: str, config_name: str, config_data: Dict[str, Any]) -> bool:
         """
@@ -269,45 +273,49 @@ class ConfigLoader:
             config_data: 配置数据
         """
         cache_key = f"{config_type}/{config_name}" if config_type else config_name
-        temp_path = ""
+        temp_path = None
         try:
             config_dir = os.path.join(self.config_dir, config_type) if config_type else str(self.config_dir)
             os.makedirs(config_dir, exist_ok=True)
 
             config_path = os.path.join(config_dir, f"{config_name}.json")
-            temp_path = f"{config_path}.tmp"
             serialized = json.dumps(config_data, ensure_ascii=False, indent=4)
 
-            # 先写入同目录临时文件，再用 os.replace 原子替换，避免写入中断时损坏原配置。
-            with open(temp_path, 'w', encoding='utf-8') as f:
-                f.write(serialized)
-                f.flush()
-                os.fsync(f.fileno())
-
-            self._replace_with_retry(temp_path, config_path)
-
-            # 写后重新读取校验。只有磁盘内容确认成功后才更新缓存。
-            with open(config_path, 'r', encoding='utf-8') as f:
-                verified_data = json.load(f)
-            expected_data = json.loads(serialized)
-            if verified_data != expected_data:
+            # 先校验本次独占的候选文件，关闭句柄后再替换，兼容 Windows。
+            with NamedTemporaryFile(
+                mode="w+", encoding="utf-8", dir=config_dir,
+                prefix=f".{os.path.basename(config_path)}.", suffix=".tmp", delete=False,
+            ) as candidate:
+                temp_path = candidate.name
+                candidate.write(serialized)
+                candidate.flush()
+                os.fsync(candidate.fileno())
+                candidate.seek(0)
+                verified_data = json.load(candidate)
+            if verified_data != json.loads(serialized):
                 raise ConfigSaveError(f"配置写入校验失败: {cache_key}")
 
-            self.cache[cache_key] = verified_data
-
-            self.logger.info(f"已保存配置: {cache_key}")
-            return True
+            with self._config_lock:
+                self._replace_with_retry(temp_path, config_path)
+                temp_path = None
+                self.cache[cache_key] = verified_data
 
         except Exception as e:
-            if temp_path and os.path.exists(temp_path):
-                try:
-                    os.remove(temp_path)
-                except OSError:
-                    pass
             self.logger.exception(f"保存配置失败 {cache_key}: {e}")
             if isinstance(e, ConfigSaveError):
                 raise
             raise ConfigSaveError(f"保存配置失败 {cache_key}: {e}") from e
+        finally:
+            if temp_path is not None:
+                try:
+                    os.remove(temp_path)
+                except FileNotFoundError:
+                    pass
+                except OSError as cleanup_error:
+                    self.logger.warning(f"清理配置临时文件失败 {temp_path}: {cleanup_error}")
+
+        self.logger.info(f"已保存配置: {cache_key}")
+        return True
 
     @staticmethod
     def _replace_with_retry(temp_path: str, config_path: str, retries: int = 5, delay_seconds: float = 0.05) -> None:
@@ -403,13 +411,11 @@ class ConfigLoader:
         Args:
             updates: 要更新的配置项
         """
-        main_config = self.get_main_config()
-
-        # 深度更新配置
-        self._deep_update(main_config, updates)
-
-        # 保存更新后的配置
-        self.save_config("", "config", main_config)
+        # 合并期间保持锁定，避免两个更新分别从同一旧快照开始。
+        with self._config_lock:
+            main_config = self.get_main_config()
+            self._deep_update(main_config, updates)
+            self.save_config("", "config", main_config)
 
 
 

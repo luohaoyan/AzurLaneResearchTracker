@@ -161,15 +161,23 @@ class ResearchProgressAnalyzer:
             "total_score": int(phase_result.get("total_score", 0)),
             "luck_value": self._normalize_luck_value(luck_result.get("luck_value")),
             "luck_level": luck_result.get("luck_level", "未知"),
+            "luck_message": luck_result.get("luck_level", "未知"),
+            "luck_rank": luck_result.get("rank"),
+            "luck_n": luck_result.get("n", 0),
+            "luck_expected": luck_result.get("expected", 0.0),
+            "luck_std_dev": luck_result.get("std_dev", 0.0),
+            "luck_difference": luck_result.get("difference", 0.0),
+            "luck_formula_used": luck_result.get("luck_formula_used", ""),
             "equipment_rows": equipment_rows,
             "message": "",
         }
 
     def _load_input_data(self, target_date: Optional[str]) -> Dict[str, Dict[str, int]]:
-        """按日期读取用户记录；日期为空时读取今日记录。"""
+        """按日期读取用户记录；日期为空时优先今日，今日为空则回退最近记录。"""
         if target_date:
             return self.user_data_manager.get_data_by_date(target_date)
-        return self.user_data_manager.get_today_data()
+        _record_date, active_data = self.user_data_manager.get_today_or_latest_data()
+        return active_data
 
     def _build_equipment_row(self, item: Dict[str, Any]) -> Dict[str, Any]:
         """把 FragmentCalculator 单件结果转换成 GUI 进度行。"""
@@ -270,6 +278,13 @@ class ResearchProgressAnalyzer:
             "total_score": 0,
             "luck_value": None,
             "luck_level": "未知",
+            "luck_message": "未知",
+            "luck_rank": None,
+            "luck_n": 0,
+            "luck_expected": 0.0,
+            "luck_std_dev": 0.0,
+            "luck_difference": 0.0,
+            "luck_formula_used": "",
             "equipment_rows": [],
             "message": message,
         }

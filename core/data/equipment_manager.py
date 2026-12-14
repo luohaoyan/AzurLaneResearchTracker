@@ -26,6 +26,7 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 from ..utils.logger import get_logger
 from ..utils.path_manager import PathManager
+from .equipment_identity import EquipmentIdentity
 
 
 class EquipmentManager:
@@ -144,34 +145,15 @@ class EquipmentManager:
         输入: phase=7, seq=3 → 输出: "S7-003"（3位数字，不够补0）"""
         return f"S{phase}-{seq:03d}"
 
+    def _identity_batch(self) -> EquipmentIdentity:
+        """按本次操作读取历史，不在单例中长期缓存。"""
+        return EquipmentIdentity(self.data_dir, (row["equipment_id"] for row in self._data))
+
     def _generate_id(self, is_research: bool, phase: int = 0) -> str:
-        """🤖 自动生成下一个装备 ID
-        - is_research=True  → 找该期最大序号+1
-        - is_research=False → 找最大 G 前缀 ID+1"""
+        """预览下一个可用编号。批量操作须复用同一个 EquipmentIdentity。"""
         if is_research and phase <= 0:
             raise ValueError(f"research equip ID needs valid phase, got phase={phase}")
-        if is_research:
-            max_seq = 0
-            prefix = f"S{phase}-"
-            for eq in self._data:
-                eid = eq.get("equipment_id", "")
-                if eid.startswith(prefix):
-                    p = self.parse_research_id(eid)
-                    if p and p[1] > max_seq:
-                        max_seq = p[1]
-            return self.make_research_id(phase, max_seq + 1)
-        else:
-            max_seq = 0
-            for eq in self._data:
-                eid = eq.get("equipment_id", "")
-                if eid.startswith("G"):
-                    try:
-                        seq = int(eid[1:])
-                        if seq > max_seq:
-                            max_seq = seq
-                    except ValueError:
-                        pass
-            return f"G{max_seq + 1:04d}"
+        return self._identity_batch().allocate(phase if is_research else 0)
 
     def _is_research_equipment(self, equipment_id: str) -> bool:
         """🔍 判断是否为科研装备（ID 格式为 S{期数}-{序号}）"""
@@ -290,6 +272,10 @@ class EquipmentManager:
              "equipment_id":"S1-001"(可选, 不传自动生成),
              "research_phase":7(仅用于生成ID时判断是否为科研装备, 不入CSV)}
         输出: True=成功, False=失败"""
+        return self._add_equipment(equipment, self._identity_batch())
+
+    def _add_equipment(self, equipment: Dict[str, Any], batch: EquipmentIdentity) -> bool:
+        """单条和批量新增走同一条校验路径。"""
         try:
             name = equipment.get("name", "").strip()
             if not name:
@@ -303,13 +289,10 @@ class EquipmentManager:
                 self.logger.warning(f"无效稀有度ID:{rarity_id}")
                 return False
             eq_id = str(equipment.get("equipment_id", "")).strip()
-            if not eq_id:
-                # 没传 ID 就自动生成：通过 research_phase>0 判断是否为科研装备
-                research_phase = int(equipment.get("research_phase", 0))
-                eq_id = self._generate_id(research_phase > 0, research_phase)
-            elif self.get_by_id(eq_id):
-                self.logger.warning(f"装备ID已存在:{eq_id}")
-                return False
+            if eq_id:
+                eq_id = batch.claim(eq_id)
+            else:
+                eq_id = batch.allocate(int(equipment.get("research_phase", 0)))
             record = {
                 "equipment_id": eq_id,
                 "name": name,
@@ -327,8 +310,11 @@ class EquipmentManager:
     def update_equipment(self, equipment_id: str, updates: Dict[str, Any]) -> bool:
         """🔄 更新装备信息（改名时自动检查是否重名）
         输入: update_equipment("S1-001", {"name":"新名字","rarity_id":4})
-        注意: research_phase 不可更新（它编码在 ID 中）"""
+        注意: 编号和其中的科研期数不可修改，避免历史数量指向其他装备。"""
         try:
+            if "equipment_id" in updates and updates["equipment_id"] != equipment_id:
+                self.logger.warning("不能通过更新装备修改编号")
+                return False
             new_name = updates.get("name", "").strip()
             if new_name:
                 existing = self.get_by_name(new_name)
@@ -371,8 +357,9 @@ class EquipmentManager:
         """📦 批量导入装备，自动跳过重名
         返回: {"total":总数, "added":成功数, "skipped":跳过数, "failed":失败数}"""
         added = skipped = failed = 0
+        batch = self._identity_batch()
         for eq in equipment_list:
-            if self.add_equipment(eq):
+            if self._add_equipment(eq, batch):
                 added += 1
             elif self.get_by_name(eq.get("name", "")):
                 skipped += 1
