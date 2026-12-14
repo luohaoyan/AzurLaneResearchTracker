@@ -21,7 +21,7 @@ import sys
 from datetime import datetime
 from typing import List, Optional
 
-from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QTimer, Signal
+from PySide6.QtCore import QEasingCurve, QObject, QPropertyAnimation, QTimer, Signal, Slot
 from PySide6.QtGui import QGuiApplication, QTextCursor, QTextOption
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -46,6 +46,12 @@ from ui.widgets.task_drawer import build_task_summary_text
 # 🏗️ 第二部分：核心类
 # ============================================================
 
+class _LogRelay(QObject):
+    """日志线程只发信号，由抽屉所属线程处理消息。"""
+
+    record = Signal(object, str, str)
+
+
 class GuiLogHandler(logging.Handler):
     """
     GUI 日志处理器。
@@ -54,13 +60,20 @@ class GuiLogHandler(logging.Handler):
     输出：
         logging.Handler，把标准日志推送给抽屉。
     使用示例：
-        logger.addHandler(GuiLogHandler(drawer))
+        drawer.install_logging_handler()
     """
 
     def __init__(self, drawer: "LogDrawer") -> None:
-        """创建处理器并保存抽屉引用。"""
+        """以 Qt 信号连接抽屉，避免标准 logger 持有窗口。"""
         super().__init__(logging.DEBUG)
-        self.drawer = drawer
+        self.logger = get_std_logger()
+        self._relay = _LogRelay()
+        self._relay.record.connect(drawer._receive_log)
+
+    def close(self) -> None:
+        """只移除当前抽屉的订阅，也用于 Qt 直接销毁抽屉时的清理。"""
+        self.logger.removeHandler(self)
+        super().close()
 
     def emit(self, record: logging.LogRecord) -> None:
         """
@@ -73,7 +86,7 @@ class GuiLogHandler(logging.Handler):
             logging 会自动调用。
         """
         try:
-            self.drawer.append_record(record.levelname, self.format(record))
+            self._relay.record.emit(self, record.levelname, self.format(record))
         except Exception:
             self.handleError(record)
 
@@ -177,8 +190,24 @@ class LogDrawer(QWidget):
         handler = GuiLogHandler(self)
         formatter = logging.Formatter("%(message)s")
         handler.setFormatter(formatter)
-        get_std_logger().addHandler(handler)
         self._handler = handler
+        self.destroyed.connect(handler.close)
+        handler.logger.addHandler(handler)
+
+    def uninstall_logging_handler(self) -> None:
+        """关闭本次订阅，保留抽屉内容供窗口再次显示。"""
+        handler = self._handler
+        if handler is None:
+            return
+        self._handler = None
+        self.destroyed.disconnect(handler.close)
+        handler.close()
+
+    @Slot(object, str, str)
+    def _receive_log(self, handler: GuiLogHandler, level: str, message: str) -> None:
+        """丢弃关闭前排队、在关闭或重新打开后才到达的旧订阅消息。"""
+        if handler is self._handler:
+            self.append_record(level, message)
 
     def append_record(self, level: str, message: str) -> None:
         """
@@ -204,7 +233,7 @@ class LogDrawer(QWidget):
         使用示例：
             drawer.append_message("INFO", "用户打开日志")
         """
-        self._append_entry(level, message)
+        self.append_record(level, message)
 
     def toggle(self) -> None:
         """
@@ -357,6 +386,7 @@ class LogDrawer(QWidget):
         self._entries.clear()
         self.log_text.clear()
 
+    @Slot(str, str)
     def _on_log_added(self, level: str, message: str) -> None:
         """Qt 信号槽：把跨层日志写入 GUI 列表。"""
         self._append_entry(level, message)

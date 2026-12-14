@@ -21,7 +21,6 @@ from ..utils.logger import get_logger
 from .crawler_sync import get_crawler_data_synchronizer
 from .equipment_crawler import get_equipment_crawler
 from .research_crawler import get_research_crawler
-from .special_equipment_manager import get_special_equipment_manager
 
 
 # ============================================================
@@ -63,17 +62,18 @@ def run_update(
     logger = get_logger()
     run_name = workspace_name or datetime.now().strftime("%Y%m%d_%H%M%S")
 
-    def report(progress: int, message: str, detail: str = "") -> None:
+    def report(progress: int, message: str, detail: str = "") -> object:
         """把 crawler 阶段进度转交给 GUI 任务清单。"""
         if progress_callback is not None:
-            progress_callback(max(0, min(100, int(progress))), message, detail)
+            return progress_callback(max(0, min(100, int(progress))), message, detail)
+        return None
 
-    def scale_progress(start: int, end: int) -> Callable[[int, str, str], None]:
+    def scale_progress(start: int, end: int) -> Callable[[int, str, str], object]:
         """把子任务 0-100 进度映射到总任务进度区间。"""
-        def reporter(progress: int, message: str, detail: str = "") -> None:
+        def reporter(progress: int, message: str, detail: str = "") -> object:
             safe_progress = max(0, min(100, int(progress)))
             mapped_progress = start + round((end - start) * safe_progress / 100)
-            report(mapped_progress, message, detail)
+            return report(mapped_progress, message, detail)
 
         return reporter
 
@@ -97,8 +97,7 @@ def run_update(
         equipment_run_dir=equipment_result.workspace_dir,
         research_run_dir=research_result.workspace_dir,
     )
-    report(97, "正式数据已同步，正在刷新特殊装备缓存。", f"备份目录={sync_result.backup_dir}")
-    get_special_equipment_manager().reload()
+    report(97, "正式数据已同步，正在整理更新结果。", f"备份目录={sync_result.backup_dir}")
 
     message = _build_success_message(
         len(sync_result.final_library_rows),

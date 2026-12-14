@@ -24,7 +24,7 @@ from matplotlib import rcParams
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from PySide6.QtCore import QEasingCurve, QEvent, QObject, QParallelAnimationGroup, QDate, QPropertyAnimation, QThread, Qt, QTimer, Signal, Slot
-from PySide6.QtGui import QAction, QCloseEvent, QColor, QIcon, QMovie, QPixmap, QResizeEvent, QTextCharFormat, QWheelEvent
+from PySide6.QtGui import QAction, QCloseEvent, QColor, QIcon, QMovie, QPixmap, QResizeEvent, QShowEvent, QTextCharFormat, QWheelEvent
 from PySide6.QtWidgets import (
     QApplication,
     QAbstractItemView,
@@ -5192,6 +5192,11 @@ class MainWindow(QMainWindow):
         if hasattr(self, "task_drawer"):
             self.task_drawer.fit_to_parent()
 
+    def showEvent(self, event: QShowEvent) -> None:
+        """同一窗口关闭后重新显示时恢复日志订阅。"""
+        self.log_drawer.install_logging_handler()
+        super().showEvent(event)
+
     def closeEvent(self, event: QCloseEvent) -> None:
         """避免应用退出时销毁正在同步装备资料的工作线程。"""
         if get_gui_task_manager().is_running("library_crawler_update"):
@@ -5199,6 +5204,8 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("装备资料正在更新，请在任务结束后关闭窗口。")
             return
         super().closeEvent(event)
+        if event.isAccepted():
+            self.log_drawer.uninstall_logging_handler()
 
     def _build_navigation_panel(self) -> QWidget:
         """构建左侧导航栏。"""

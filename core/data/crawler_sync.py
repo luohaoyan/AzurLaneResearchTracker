@@ -28,10 +28,12 @@ import shutil
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from functools import cache
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 from uuid import uuid4
 
+from ..calculation.formula_manager import FormulaManager, preserve_committed_classifications
 from ..utils.config_loader import get_config_loader
 from ..utils.logger import get_logger
 from ..utils.path_manager import PathManager
@@ -802,20 +804,25 @@ class CrawlerDataSynchronizer:
         }
         return rarity_map.get(text, "未知")
 
-    def _refresh_loaded_managers(self, warnings: List[str]) -> None:
-        """不初始化其他目录的单例，避免同进程下一批使用旧编号。"""
+    def _refresh_loaded_managers(self, plan: _SyncPlan) -> None:
+        """清单发布后，在同一个读写边界内更新数据层和计算层。"""
         from . import equipment_manager, research_manager, special_equipment_manager
 
-        for module in (equipment_manager, research_manager, special_equipment_manager):
-            manager = module._instance_cache
-            if manager is None:
+        for cls in (equipment_manager.EquipmentManager, research_manager.ResearchManager,
+                    special_equipment_manager.SpecialEquipmentManager):
+            manager = cls._instance
+            if manager is None or not getattr(manager, "_initialized", False):
                 continue
             try:
                 path = manager.csv_path
                 if path.parent.resolve() == self.data_root.resolve() and path.is_file():
                     manager.reload()
             except Exception as exc:
-                warnings.append(f"正式数据已提交，{module.__name__} 缓存刷新失败: {exc}")
+                plan.warnings.append(f"正式数据已提交，{cls.__name__} 缓存刷新失败: {exc}")
+        try:
+            FormulaManager.refresh_loaded_classifications(self.data_root, plan.phases, plan.special)
+        except Exception as exc:
+            plan.warnings.append(f"正式数据已提交，FormulaManager 缓存刷新失败: {exc}")
 
     def _target_snapshot(self) -> Dict[str, str]:
         folder = self.settings.data_images_dir_name
@@ -964,9 +971,14 @@ class CrawlerDataSynchronizer:
         candidate.mkdir()
         after = self._prepare_candidate(candidate, before, tables, plan.copies, plan.warnings, progress_callback)
         manifest_payload["warnings"] = list(plan.warnings)
-        with history_write_lock(self.data_root):
-            self._commit_candidate(result, candidate, before, after, manifest_payload, progress_callback, plan)
-        self._refresh_loaded_managers(plan.warnings)
+
+        @cache
+        def read_backup(name: str) -> List[Dict[str, str]]:
+            return _load_csv_rows(backup_dir / name) if name in before else []
+
+        with preserve_committed_classifications(self.data_root, read_backup, lambda: self._refresh_loaded_managers(plan)):
+            with history_write_lock(self.data_root):
+                self._commit_candidate(result, candidate, before, after, manifest_payload, progress_callback, plan)
 
         self.logger.info(
             "爬虫数据同步完成: 装备%s条, 图片%s条, 科研期数%s条, 工作区%s",

@@ -27,11 +27,52 @@
 """
 import json
 import os
-from typing import Any, Dict, List, Optional
+from contextlib import contextmanager
+from functools import wraps
+from pathlib import Path
+from threading import RLock
+from typing import Any, Callable, Dict, List, Optional
 
 from ..utils.logger import get_logger
 from ..utils.path_manager import PathManager
 from ..utils.config_loader import get_config_loader
+
+
+_equipment_cache_lock = RLock()
+_pending_reads: Dict[Path, Callable[[str], List[Dict[str, str]]]] = {}
+
+
+@contextmanager
+def preserve_committed_classifications(data_root: Path, read_backup, publish: Callable[[], None]):
+    """提交前首次计算只读备份。成功时在同一把锁内结束备份读取并切换缓存。"""
+    root = data_root.resolve()
+    with _equipment_cache_lock:
+        _pending_reads[root] = read_backup
+    committed = False
+    try:
+        yield
+        committed = True
+    finally:
+        with _equipment_cache_lock:
+            del _pending_reads[root]
+            if committed:
+                publish()
+
+
+def pending_equipment_reader():
+    """计算器还未绑定装备管理器时，避免从替换中的 CSV 创建单例。"""
+    if _pending_reads:
+        return _pending_reads.get(PathManager.get_data_dir().resolve())
+    return None
+
+
+def with_equipment_cache(method):
+    """同步器重载期间，单次计算不能跨越两个版本的装备分类。"""
+    @wraps(method)
+    def locked(*args, **kwargs):
+        with _equipment_cache_lock:
+            return method(*args, **kwargs)
+    return locked
 
 
 class FormulaManager:
@@ -70,6 +111,7 @@ class FormulaManager:
             cls._instance = super().__new__(cls)
         return cls._instance
 
+    @with_equipment_cache
     def __init__(self):
         if hasattr(self, "_initialized"):
             return
@@ -88,6 +130,7 @@ class FormulaManager:
         self._equip_manager = None
         # ── 科研管理器缓存 ──
         self._research_manager = None
+        self._data_root = PathManager.get_data_dir().resolve()
 
         self._load_from_config()
         self._build_research_id_set()
@@ -168,6 +211,21 @@ class FormulaManager:
                     parsed_messages.append((min_rank, max_rank, message))
         return parsed_messages or list(self.DEFAULT_LUCK_MESSAGES)
 
+    @staticmethod
+    def _research_ids(phases: List[Dict[str, Any]]) -> set[str]:
+        return {
+            eid.strip() for phase in phases
+            for eid in (phase.get("equipment_list") or "").split(",") if eid.strip()
+        }
+
+    @with_equipment_cache
+    def get_research_phases(self) -> List[Dict[str, Any]]:
+        """期数汇总与科研分类使用同一已提交版本。"""
+        backup = _pending_reads.get(self._data_root)
+        if backup is not None:
+            return [dict(row, phase_number=int(row["phase_number"])) for row in backup("research_phases.csv")]
+        return self.research_manager.get_all()
+
     def _build_research_id_set(self):
         """【内部】从 ResearchManager 的 research_phases.csv 提取所有科研装备 ID
         构建 self._research_equipment_ids 集合，用于快速判断某个 ID 是否为科研装备。
@@ -178,15 +236,9 @@ class FormulaManager:
         ③ 拆分后加入集合
         """
         try:
-            self._research_equipment_ids.clear()
-            phases = self.research_manager.get_all()
-            for phase in phases:
-                equip_list_str = phase.get("equipment_list", "")
-                if equip_list_str:
-                    for eid in equip_list_str.split(","):
-                        eid = eid.strip()
-                        if eid:
-                            self._research_equipment_ids.add(eid)
+            self._research_equipment_ids = self._research_ids(self.get_research_phases())
+            if self._research_manager is not None:
+                self._data_root = self._research_manager.csv_path.parent.resolve()
             self.logger.debug(f"已构建科研装备ID集合: {len(self._research_equipment_ids)} 件")
         except Exception as e:
             self.logger.error(f"构建科研装备ID集合失败: {e}")
@@ -196,7 +248,11 @@ class FormulaManager:
         """【内部】延迟获取特殊装备 ID 集合（首次访问时从 SpecialEquipmentManager 加载）"""
         if self._special_equipment_ids is None:
             try:
-                self._special_equipment_ids = self.special_manager.get_all_ids()
+                backup = _pending_reads.get(self._data_root)
+                if backup is not None:
+                    self._special_equipment_ids = self._special_ids(backup("special_equipment.csv"))
+                else:
+                    self._special_equipment_ids = self.special_manager.get_all_ids()
             except Exception as e:
                 self.logger.error(f"获取特殊装备ID列表失败: {e}")
                 self._special_equipment_ids = set()
@@ -206,6 +262,7 @@ class FormulaManager:
     #  核心方法 — 碎片等值查询
     # ══════════════════════════════════════════════════════════════
 
+    @with_equipment_cache
     def get_equivalent(self, equipment_id: str, rarity_id: int) -> Optional[int]:
         """🔢 根据装备 ID 和稀有度返回每件装备的碎片等值
         
@@ -263,6 +320,7 @@ class FormulaManager:
         self.logger.warning(f"未知稀有度: rarity_id={rarity_id}, equipment_id={eq_id}")
         return None
 
+    @with_equipment_cache
     def is_research_equipment(self, equipment_id: str) -> bool:
         """🔎 判断某个装备是否为科研装备（ID 在 research_phases.csv 的 equipment_list 中）
         
@@ -274,6 +332,7 @@ class FormulaManager:
         """
         return str(equipment_id).strip() in self._research_equipment_ids
 
+    @with_equipment_cache
     def is_special_equipment(self, equipment_id: str) -> bool:
         """🔎 判断某个装备是否为特殊装备（ID 在 special_equipment.csv 中）
         
@@ -285,6 +344,7 @@ class FormulaManager:
         """
         return str(equipment_id).strip() in self._special_id_set
 
+    @with_equipment_cache
     def get_equipment_category(self, equipment_id: str, rarity_id: int) -> str:
         """🏷️ 获取装备的类别标签（用于调试和UI展示）
         
@@ -388,8 +448,12 @@ class FormulaManager:
             self._special_equipment_ids = None
         return result
 
+    @with_equipment_cache
     def get_special_equipment_list(self) -> List[Dict[str, Any]]:
         """📋 获取所有特殊装备列表"""
+        backup = _pending_reads.get(self._data_root)
+        if backup is not None:
+            return [row.copy() for row in backup("special_equipment.csv")]
         return self.special_manager.get_all()
 
     # ══════════════════════════════════════════════════════════════
@@ -431,6 +495,29 @@ class FormulaManager:
     #  缓存刷新
     # ══════════════════════════════════════════════════════════════
 
+    @staticmethod
+    def _special_ids(rows: List[Dict[str, str]]) -> set[str]:
+        return {eid for row in rows if (eid := row["equipment_id"].strip())}
+
+    @classmethod
+    @with_equipment_cache
+    def refresh_loaded_classifications(
+        cls, data_root: Path, phases: List[Dict[str, str]], special: List[Dict[str, str]],
+    ) -> None:
+        """只发布已提交的分类，保留公式配置和未加载管理器的惰性。"""
+        manager = cls._instance
+        if manager is None or not getattr(manager, "_initialized", False):
+            return
+        root = data_root.resolve()
+        if manager._data_root != root:
+            return
+        loaded = manager._special_manager
+        research_ids = cls._research_ids(phases)
+        if loaded is None or loaded.csv_path.parent.resolve() == root:
+            manager._special_equipment_ids = cls._special_ids(special)
+        manager._research_equipment_ids = research_ids
+
+    @with_equipment_cache
     def refresh(self):
         """🔄 重新加载所有配置和缓存（用于CSV修改后刷新）"""
         self._load_from_config()

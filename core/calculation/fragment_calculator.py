@@ -27,7 +27,7 @@ from typing import Any, Dict, List, Optional
 
 from ..utils.logger import get_logger
 from ..data.equipment_manager import get_equipment_manager
-from .formula_manager import get_formula_manager
+from .formula_manager import get_formula_manager, pending_equipment_reader, with_equipment_cache
 
 
 class FragmentCalculator:
@@ -80,6 +80,7 @@ class FragmentCalculator:
     #  核心方法 — 单件装备计算
     # ══════════════════════════════════════════════════════════════
 
+    @with_equipment_cache
     def calculate_single(self, equipment_id: str,
                          equipment_count: int = 0,
                          fragment_count: int = 0) -> Dict[str, Any]:
@@ -109,7 +110,11 @@ class FragmentCalculator:
         frag_count = max(0, int(fragment_count))
 
         # ── 步骤①: 从装备管理器查询装备信息 ──
-        equip = self.equip_manager.get_by_id(eq_id)
+        backup = pending_equipment_reader() if self._equip_manager is None else None
+        if backup is None:
+            equip = self.equip_manager.get_by_id(eq_id)
+        else:
+            equip = next((row for row in backup("equipment_library.csv") if row["equipment_id"] == eq_id), None)
         if not equip:
             self.logger.warning(f"装备不存在: {eq_id}")
             return {
@@ -125,12 +130,16 @@ class FragmentCalculator:
                 "error": f"装备ID '{eq_id}' 在装备库中不存在",
             }
 
-        rarity_id = equip.get("rarity_id", 0)
+        rarity_id = int(equip.get("rarity_id", 0))
         equip_name = equip.get("name", "未知")
 
         # ── 步骤②: 获取稀有度名称 ──
-        equip_with_rarity = self.equip_manager.get_with_rarity_name(equip)
-        rarity_name = equip_with_rarity.get("rarity_name", "未知") if equip_with_rarity else "未知"
+        if backup is None:
+            equip_with_rarity = self.equip_manager.get_with_rarity_name(equip)
+            rarity_name = equip_with_rarity.get("rarity_name", "未知") if equip_with_rarity else "未知"
+        else:
+            from ..data.rarity_manager import get_rarity_manager
+            rarity_name = (get_rarity_manager().get_by_id(rarity_id) or {}).get("name", "未知")
 
         # ── 步骤③: 获取装备类别和碎片等值 ──
         category = self.formula_manager.get_equipment_category(eq_id, rarity_id)
@@ -182,6 +191,7 @@ class FragmentCalculator:
     #  批量计算
     # ══════════════════════════════════════════════════════════════
 
+    @with_equipment_cache
     def calculate_batch(self, input_data: Dict[str, Dict[str, int]]) -> List[Dict[str, Any]]:
         """📦 批量计算多件装备的碎片等值
         
@@ -217,6 +227,7 @@ class FragmentCalculator:
     #  按期数汇总计算
     # ══════════════════════════════════════════════════════════════
 
+    @with_equipment_cache
     def calculate_by_phase(self, phase_number: int,
                            input_data: Optional[Dict[str, Dict[str, int]]] = None) -> Dict[str, Any]:
         """📊 计算某一期科研中所有装备的碎片等值汇总
@@ -236,11 +247,9 @@ class FragmentCalculator:
                 "equipment_count": 2,               ← 该期装备总数
             }
         """
-        from ..data.research_manager import get_research_manager
-        research_mgr = get_research_manager()
-
         # ── 步骤①: 获取该期的期数信息和装备列表 ──
-        phase = research_mgr.get_by_phase(phase_number)
+        phases = self.formula_manager.get_research_phases()
+        phase = next((row for row in phases if row["phase_number"] == phase_number), None)
         if not phase:
             self.logger.warning(f"科研期数不存在: 第{phase_number}期")
             return {
@@ -294,6 +303,7 @@ class FragmentCalculator:
             "equipment_count": len(equip_ids),
         }
 
+    @with_equipment_cache
     def calculate_all_phases(self,
                              input_data: Optional[Dict[str, Dict[str, int]]] = None) -> Dict[str, Any]:
         """📊 计算所有科研期数的碎片等值汇总
@@ -306,10 +316,7 @@ class FragmentCalculator:
                 "total_phases": 6,
             }
         """
-        from ..data.research_manager import get_research_manager
-        research_mgr = get_research_manager()
-
-        all_phases = research_mgr.get_all()
+        all_phases = self.formula_manager.get_research_phases()
         phase_results: List[Dict[str, Any]] = []
         overall_total = 0
         total_valid = 0
