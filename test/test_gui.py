@@ -15,7 +15,9 @@ from __future__ import annotations
 # 📦 第一部分：导入依赖
 # ============================================================
 
+import json
 import os
+from pathlib import Path
 from typing import Generator
 
 import pytest
@@ -39,6 +41,15 @@ from ui.main_window import (
 )
 from ui.theme import ThemeTokens, build_stylesheet, get_theme_skin, list_theme_skins
 from ui.ui_config import get_ui_config_manager
+
+
+def _expected_gui_version() -> str:
+    """直接读取发行配置，独立于 GUI 版本函数和配置缓存。"""
+    config_path = Path(__file__).resolve().parents[1] / "config" / "config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8-sig"))
+    version = config["app"]["version"].strip().removeprefix("v")
+    assert version, "config/config.json 的 app.version 不能为空"
+    return f"v{version}"
 
 
 def _wait_until(condition: object, timeout_ms: int = 1500, interval_ms: int = 25) -> bool:
@@ -74,7 +85,7 @@ def test_main_window_creates_navigation_and_pages(qapp: QApplication) -> None:
     window = MainWindow()
 
     assert "碧蓝航线科研装备统计器" in window.windowTitle()
-    assert "v0.5.0" in window.windowTitle()
+    assert window.windowTitle().endswith(f" {_expected_gui_version()}")
     assert window.navigation_list.count() == 9
     assert window.page_stack.count() == 9
     assert window.task_drawer.width() == window.task_drawer.collapsed_width
@@ -126,7 +137,7 @@ def test_main_window_task_drawer_overlays_without_layout_shift(qapp: QApplicatio
 
 def test_gui_version_reads_main_config() -> None:
     """GUI 版本号应来自 config/config.json 的 app.version，而不是写死在窗口代码里。"""
-    assert get_gui_version() == "v0.5.0"
+    assert get_gui_version() == _expected_gui_version()
 
 
 def test_navigation_switches_page_stack(qapp: QApplication) -> None:
